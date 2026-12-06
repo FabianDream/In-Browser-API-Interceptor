@@ -1,8 +1,6 @@
 // ==UserScript==
 // @name         UpLearn
-// @namespace    https://github.com/local/uplearn-telemetry-blocker
-// @version      4.0.0
-// @description  hi
+// @version      4.0.1
 // @match        https://web.uplearn.co.uk/*
 // @run-at       document-start
 // @grant        none
@@ -139,6 +137,7 @@
     const WINDOW_POS_KEY         = '__ul_win_pos';
     const MANUAL_BUTTON_ID       = 'us-timespent-btn';
     const DARK_MODE_STYLE_ID     = '__ul-dark-styles';
+    const DARK_MODE_PSEUDO_ID    = '__ul-dark-pseudo-styles';
     const VIDEO_OP               = 'CompleteVideoLesson';
     const MAX_SCAN               = 65536;
     const HOST_SERVICE_CACHE_MAX = 256;
@@ -202,7 +201,6 @@
         suppressConsoleNoise:        true,
         timeBoostEnabled:            true,
         dynamicTimeEnabled:          true,
-        predictFinalCallEnabled:     true,
         extraSecondsMin:             30,
         extraSecondsMax:             90,
         manualTimeButtonEnabled:     true,
@@ -226,7 +224,6 @@
 
     const BOOLEAN_SETTING_KEYS = [
         'dynamicTimeEnabled',
-        'predictFinalCallEnabled',
         'manualTimeButtonEnabled',
         'manualTimeStacksWithAuto',
         'fullVideoWatchedEnabled',
@@ -356,9 +353,21 @@
         domObserverConnected:       false,
         darkObserver:               null,
         darkObserverConnected:      false,
+        darkHeadObserver:           null,
+        darkModeRaf:                null,
+        darkPendingNodes:           null,
+        darkPseudoTimer:            null,
         lastResolvedSubmitBtn:      null,
         manualBtnTimer:             null,
+        manualBtnPosRaf:            null,
+        manualBtnSubmitObserver:    null,
+        manualBtnResizeObserver:    null,
+        manualBtnTrackingBound:     false,
+        manualBtnLastLeft:          NaN,
+        manualBtnLastTop:           NaN,
+        manualBtnLastVis:           null,
         pillOpacityLogTimer:        null,
+        accentColorLogTimer:        null,
         bindings:                   {},
         statsUnsub:                 null,
         pillStatsUnsub:             null,
@@ -389,6 +398,16 @@
         s.extraSecondsMax = max;
     }
 
+    function normalizeHexColor(val) {
+        if (typeof val !== 'string') return null;
+        let hex = val.trim().toLowerCase();
+        if (hex.startsWith('#')) hex = hex.slice(1);
+        if (/^[0-9a-f]{3}$/.test(hex)) {
+            hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+        }
+        return /^[0-9a-f]{6}$/.test(hex) ? `#${hex}` : null;
+    }
+
     function loadSettings() {
         const s = Object.assign({}, DEFAULT_SETTINGS);
         s.telemetryServices = Object.assign({}, DEFAULT_SETTINGS.telemetryServices);
@@ -407,6 +426,7 @@
                 delete parsed.boostQuizQuestions;
                 delete parsed.boostGroupCompletion;
                 delete parsed.showStats;
+                delete parsed.predictFinalCallEnabled;
 
                 if (parsed.telemetryServices && typeof parsed.telemetryServices === 'object') {
                     for (const k in TELEMETRY_SERVICES) {
@@ -457,6 +477,7 @@
             s.pillVisible = false;
         }
         s.uiToggleKeybind = normalizeKeybind(s.uiToggleKeybind);
+        s.accentColor = normalizeHexColor(s.accentColor) || DEFAULT_SETTINGS.accentColor;
         return s;
     }
 
@@ -1170,6 +1191,65 @@
         patchMethod(Element.prototype, 'setAttribute', patchedSetAttribute, 'setAttribute');
     } catch (e) { WARN('setAttribute patch failed', e); }
 
+    const RESERVED_MODULE_SEGMENTS = new Set([
+        'up', 'exam-paper', 'exam-practice', 'goals', 'expired',
+        'notifications', 'restore', 'refresh-my-knowledge',
+    ]);
+    const DEDICATED_SUB_QUIZ_SEGMENTS = new Set([
+        'strengthen', 'spaced-practice-quiz', 'diagnostic-quiz',
+    ]);
+    const NON_ACTIVITY_SUB_SEGMENTS = new Set([
+        'strengthen-end', 'checkpoint', 'homework', 'results', 'summary',
+    ]);
+
+    let lastClassifiedPath = null;
+    let lastClassifiedRouteKind = null;
+
+    function invalidateRouteCache() {
+        lastClassifiedPath = null;
+    }
+
+    function classifyQuestionRoute(pathnameOverride) {
+        let pathname = pathnameOverride;
+        if (pathname == null) {
+            pathname = (typeof location !== 'undefined' && location.pathname) ? location.pathname : '';
+        }
+        if (pathname === lastClassifiedPath) return lastClassifiedRouteKind;
+
+        let kind = null;
+        if (pathname) {
+            const segs = pathname.split('/').filter(Boolean);
+            const len = segs.length;
+            if (len === 4 && segs[0] === 'learn') {
+                const modSeg = segs[2];
+                const subSeg = segs[3];
+                if (modSeg === 'exam-paper') {
+                    kind = 'dedicated_quiz';
+                } else if (!RESERVED_MODULE_SEGMENTS.has(modSeg)) {
+                    if (DEDICATED_SUB_QUIZ_SEGMENTS.has(subSeg)) {
+                        kind = 'dedicated_quiz';
+                    } else if (!NON_ACTIVITY_SUB_SEGMENTS.has(subSeg)) {
+                        kind = 'activity';
+                    }
+                }
+            } else if (len === 5 && segs[0] === 'learn' && segs[2] === 'exam-practice') {
+                kind = 'dedicated_quiz';
+            } else if (len === 3 && segs[0] === 'learn' && segs[2] === 'refresh-my-knowledge') {
+                kind = 'dedicated_quiz';
+            } else if (len === 3 && segs[0] === 'assignments' && segs[1] === 'refresh-my-knowledge') {
+                kind = 'dedicated_quiz';
+            } else if (len === 2 && (segs[0] === 'question-preview' || segs[0] === 'standalone-question-preview')) {
+                kind = 'dedicated_quiz';
+            } else if (len === 3 && segs[0] === 'experiment' && segs[1] !== 'ioe') {
+                kind = 'activity';
+            }
+        }
+
+        lastClassifiedPath = pathname;
+        lastClassifiedRouteKind = kind;
+        return kind;
+    }
+
     function isRelevantQuestionMutationNode(node) {
         if (!node || node.nodeType !== 1) return false;
         if (node === uiState.hostEl) return false;
@@ -1195,7 +1275,7 @@
     // Trailing debounce (~300ms) when no submit button is currently attached,
     // and prompt ~100ms sync when an attached button changes or is removed.
     function scheduleEnsureButton() {
-        if (!settings.manualTimeButtonEnabled) return;
+        if (!settings.manualTimeButtonEnabled || !classifyQuestionRoute()) return;
         const hasAttachedSubmit = !!(uiState.lastResolvedSubmitBtn && uiState.lastResolvedSubmitBtn.isConnected);
         if (uiState.manualBtnTimer !== null) {
             if (hasAttachedSubmit) return;
@@ -1252,7 +1332,7 @@
 
         uiState.domObserver = new MutationObserver((mutations) => {
             const blockDom = settings.blockDomElements;
-            let needButtonCheck = settings.manualTimeButtonEnabled;
+            let needButtonCheck = settings.manualTimeButtonEnabled && !!classifyQuestionRoute();
             if (!blockDom && !needButtonCheck) return;
 
             for (let i = 0; i < mutations.length; i++) {
@@ -1519,12 +1599,1164 @@
     } catch (e) { WARN('worker/blob patch failed', e); }
 
     // ============================================================
-    // 9. SOFT DARK MODE (AUTO-DISCONNECTING OBSERVER)
+    // 9. UNIVERSAL SOFT DARK MODE (ELEVATION-AWARE ADAPTIVE THEME)
     // ============================================================
-    const PARENT_INVERT      = 0.88;
-    const CHILD_CONTRAST     = 1.3158;
-    const DARK_BASE_COLOR    = '#1f1f1f';
-    const DARK_PRE_INVERT_BG = '#ffffff';
+    const DM_PALETTE = {
+        canvas:        [24, 25, 30],   // #18191e - Level 0 page canvas
+        surface:       [31, 33, 39],   // #1f2127 - Level 1 primary surfaces
+        chrome:        [26, 28, 34],   // #1a1c22 - Unified nav / header / sidebar / footer
+        elevated:      [38, 41, 49],   // #262931 - Level 2 cards, panels
+        overlay:       [43, 47, 57],   // #2b2f39 - Level 3 modals, popovers, dropdowns
+        control:       [27, 29, 35],   // #1b1d23 - Inputs, textareas, recessed wells
+        raised:        [47, 51, 62],   // #2f333e - Secondary chips, raised controls
+        hover:         [56, 61, 74],   // #383d4a - Hover elevation step
+        borderSubtle:  [52, 56, 68],   // #343844 - Subtle hairline border
+        borderStrong:  [69, 75, 90],   // #454b5a - Stronger border / input edge
+        textPrimary:   [236, 238, 242],// #eceef2 - Primary text
+        textSecondary: [180, 185, 198],// #b4b9c6 - Secondary text
+        textMuted:     [140, 147, 164],// #8c93a4 - Muted / placeholder text
+        darkInk:       [20, 22, 27],   // #14161b - Dark ink on bright accents
+    };
+
+    const DM_ELEVATION_RAMP = [
+        DM_PALETTE.canvas,
+        DM_PALETTE.surface,
+        DM_PALETTE.elevated,
+        DM_PALETTE.overlay,
+        DM_PALETTE.raised,
+        DM_PALETTE.hover,
+    ];
+
+    const DM_NAMED_COLORS = {
+        transparent: [0, 0, 0, 0],
+        black:       [0, 0, 0, 1],
+        white:       [255, 255, 255, 1],
+        gray:        [128, 128, 128, 1],
+        grey:        [128, 128, 128, 1],
+        silver:      [192, 192, 192, 1],
+        lightgray:   [211, 211, 211, 1],
+        lightgrey:   [211, 211, 211, 1],
+        darkgray:    [169, 169, 169, 1],
+        darkgrey:    [169, 169, 169, 1],
+        dimgray:     [105, 105, 105, 1],
+        dimgrey:     [105, 105, 105, 1],
+        red:         [255, 0, 0, 1],
+        green:       [0, 128, 0, 1],
+        blue:        [0, 0, 255, 1],
+        yellow:      [255, 255, 0, 1],
+        orange:      [255, 165, 0, 1],
+        purple:      [128, 0, 128, 1],
+        pink:        [255, 192, 203, 1],
+        cyan:        [0, 255, 255, 1],
+        indigo:      [75, 0, 130, 1],
+        teal:        [0, 128, 128, 1],
+        navy:        [0, 0, 128, 1],
+        maroon:      [128, 0, 0, 1],
+        olive:       [128, 128, 0, 1],
+        lime:        [0, 255, 0, 1],
+        aqua:        [0, 255, 255, 1],
+        fuchsia:     [255, 0, 255, 1],
+    };
+
+    const DM_SKIP_TAGS = new Set([
+        'SCRIPT', 'STYLE', 'LINK', 'META', 'TITLE', 'HEAD', 'NOSCRIPT',
+        'TEMPLATE', 'BASE', 'BR', 'WBR', 'SOURCE', 'TRACK', 'PARAM',
+    ]);
+    const DM_SVG_NO_TOUCH_TAGS = new Set([
+        'DEFS', 'MASK', 'CLIPPATH', 'PATTERN', 'MARKER',
+        'LINEARGRADIENT', 'RADIALGRADIENT', 'FILTER', 'SYMBOL', 'STOP',
+    ]);
+    const DM_CHROME_TAGS = new Set(['NAV', 'HEADER', 'ASIDE', 'FOOTER']);
+    const DM_CONTROL_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+    const DM_INTERACTIVE_TAGS = new Set(['BUTTON', 'A', 'SUMMARY', 'OPTION']);
+    const DM_SVG_SHAPES = new Set([
+        'path', 'rect', 'circle', 'ellipse', 'polygon', 'polyline', 'line', 'text', 'tspan',
+    ]);
+    const DM_PSEUDO_RE = /:(?:hover|focus(?:-within|-visible)?|active|checked)|::(?:before|after|placeholder)/i;
+    const DM_COLOR_TOKEN_RE = /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\)|color\(srgb\s+[^)]+\)/gi;
+    const DM_IMG_CACHE = new Map();
+    const DM_RESOLVED_BG = new WeakMap();
+    const DM_ORIG_BG = new WeakMap();
+    const DM_FA_STACK_BG = new WeakMap();
+    const DM_PSEUDO_PROPS = [
+        ['color', 'fg'],
+        ['background-color', 'bg'],
+        ['background', 'bgauto'],
+        ['background-image', 'grad'],
+        ['border-color', 'bd'],
+        ['border-top-color', 'bd'],
+        ['border-right-color', 'bd'],
+        ['border-bottom-color', 'bd'],
+        ['border-left-color', 'bd'],
+        ['outline-color', 'bd'],
+        ['box-shadow', 'sh'],
+        ['fill', 'fg'],
+        ['stroke', 'fg'],
+    ];
+    let dmLastPseudoCount = -1;
+
+    function dmClampByte(n) {
+        return n < 0 ? 0 : n > 255 ? 255 : Math.round(n);
+    }
+
+    function dmParseAlpha(val) {
+        if (val == null) return 1;
+        const s = String(val).trim();
+        if (!s || s.includes('var(')) return 1;
+        if (s.endsWith('%')) {
+            const p = parseFloat(s);
+            return Number.isFinite(p) ? Math.min(1, Math.max(0, p / 100)) : 1;
+        }
+        const n = parseFloat(s);
+        return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 1;
+    }
+
+    function dmParseColor(str) {
+        if (!str || typeof str !== 'string') return null;
+        const s = str.trim().toLowerCase();
+        if (!s || s === 'none' || s === 'inherit' || s === 'initial' || s === 'unset' || s === 'currentcolor') {
+            return null;
+        }
+        if (DM_NAMED_COLORS[s]) return DM_NAMED_COLORS[s].slice();
+
+        if (s[0] === '#') {
+            const hex = s.slice(1);
+            if (hex.length === 3 || hex.length === 4) {
+                const r = parseInt(hex[0] + hex[0], 16);
+                const g = parseInt(hex[1] + hex[1], 16);
+                const b = parseInt(hex[2] + hex[2], 16);
+                const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
+                return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b, a] : null;
+            }
+            if (hex.length === 6 || hex.length === 8) {
+                const r = parseInt(hex.slice(0, 2), 16);
+                const g = parseInt(hex.slice(2, 4), 16);
+                const b = parseInt(hex.slice(4, 6), 16);
+                const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+                return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b, a] : null;
+            }
+            return null;
+        }
+
+        const rgbMatch = s.match(/^rgba?\((.+)\)$/);
+        if (rgbMatch) {
+            const inner = rgbMatch[1].trim();
+            if (inner.includes('/')) {
+                const slashIdx = inner.indexOf('/');
+                const left = inner.slice(0, slashIdx).trim().split(/[\s,]+/);
+                const right = inner.slice(slashIdx + 1).trim();
+                if (left.length < 3) return null;
+                const parseChan = (v) => v.endsWith('%') ? (parseFloat(v) / 100) * 255 : parseFloat(v);
+                const r = dmClampByte(parseChan(left[0]));
+                const g = dmClampByte(parseChan(left[1]));
+                const b = dmClampByte(parseChan(left[2]));
+                const a = dmParseAlpha(right);
+                return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b, a] : null;
+            }
+            const parts = inner.split(/[\s,]+/);
+            if (parts.length < 3) return null;
+            const parseChan = (v) => v.endsWith('%') ? (parseFloat(v) / 100) * 255 : parseFloat(v);
+            const r = dmClampByte(parseChan(parts[0]));
+            const g = dmClampByte(parseChan(parts[1]));
+            const b = dmClampByte(parseChan(parts[2]));
+            const a = parts.length >= 4 ? dmParseAlpha(parts[3]) : 1;
+            return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b, a] : null;
+        }
+
+        const srgbMatch = s.match(/^color\(srgb\s+([^)]+)\)$/);
+        if (srgbMatch) {
+            const [leftPart, rightPart] = srgbMatch[1].split('/');
+            const chans = leftPart.trim().split(/\s+/);
+            if (chans.length >= 3) {
+                const r = dmClampByte(parseFloat(chans[0]) * 255);
+                const g = dmClampByte(parseFloat(chans[1]) * 255);
+                const b = dmClampByte(parseFloat(chans[2]) * 255);
+                const a = rightPart ? dmParseAlpha(rightPart) : 1;
+                return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b, a] : null;
+            }
+        }
+
+        const hslMatch = s.match(/^hsla?\((.+)\)$/);
+        if (hslMatch) {
+            const inner = hslMatch[1].trim();
+            const [leftPart, rightPart] = inner.split('/');
+            const parts = leftPart.trim().split(/[\s,]+/);
+            if (parts.length >= 3) {
+                let h = parseFloat(parts[0]);
+                if (parts[0].endsWith('turn')) h *= 360;
+                else if (parts[0].endsWith('rad')) h *= 180 / Math.PI;
+                const sat = parseFloat(parts[1]) / 100;
+                const lig = parseFloat(parts[2]) / 100;
+                const a = rightPart ? dmParseAlpha(rightPart) : (parts.length >= 4 ? dmParseAlpha(parts[3]) : 1);
+                if (Number.isFinite(h) && Number.isFinite(sat) && Number.isFinite(lig)) {
+                    const rgb = dmHslToRgb(h, Math.min(1, Math.max(0, sat)), Math.min(1, Math.max(0, lig)));
+                    return [rgb[0], rgb[1], rgb[2], a];
+                }
+            }
+        }
+        return null;
+    }
+
+    function dmRgbToHsl(r, g, b) {
+        r /= 255; g /= 255; b /= 255;
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const l = (max + min) / 2;
+        if (max === min) return { h: 0, s: 0, l };
+        const d = max - min;
+        const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+        let h = 0;
+        if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+        else if (max === g) h = (b - r) / d + 2;
+        else h = (r - g) / d + 4;
+        return { h: (h * 60) % 360, s, l };
+    }
+
+    function dmHslToRgb(h, s, l) {
+        h = ((h % 360) + 360) % 360;
+        if (s <= 0) {
+            const v = dmClampByte(l * 255);
+            return [v, v, v];
+        }
+        const c = (1 - Math.abs(2 * l - 1)) * s;
+        const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+        const m = l - c / 2;
+        let r1 = 0, g1 = 0, b1 = 0;
+        if (h < 60) { r1 = c; g1 = x; }
+        else if (h < 120) { r1 = x; g1 = c; }
+        else if (h < 180) { g1 = c; b1 = x; }
+        else if (h < 240) { g1 = x; b1 = c; }
+        else if (h < 300) { r1 = x; b1 = c; }
+        else { r1 = c; b1 = x; }
+        return [dmClampByte((r1 + m) * 255), dmClampByte((g1 + m) * 255), dmClampByte((b1 + m) * 255)];
+    }
+
+    function dmRelLuminance(r, g, b) {
+        const toLin = (c) => {
+            const v = c / 255;
+            return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+    }
+
+    function dmContrastRatio(rgb1, rgb2) {
+        const l1 = dmRelLuminance(rgb1[0], rgb1[1], rgb1[2]);
+        const l2 = dmRelLuminance(rgb2[0], rgb2[1], rgb2[2]);
+        const hi = Math.max(l1, l2);
+        const lo = Math.min(l1, l2);
+        return (hi + 0.05) / (lo + 0.05);
+    }
+
+    function dmCompositeOver(fg, bgRgb) {
+        const a = fg.length >= 4 ? fg[3] : 1;
+        if (a >= 0.996) return [fg[0], fg[1], fg[2]];
+        if (a <= 0.004) return [bgRgb[0], bgRgb[1], bgRgb[2]];
+        return [
+            dmClampByte(fg[0] * a + bgRgb[0] * (1 - a)),
+            dmClampByte(fg[1] * a + bgRgb[1] * (1 - a)),
+            dmClampByte(fg[2] * a + bgRgb[2] * (1 - a)),
+        ];
+    }
+
+    function dmFormatRgba(rgb, a = 1) {
+        const r = dmClampByte(rgb[0]);
+        const g = dmClampByte(rgb[1]);
+        const b = dmClampByte(rgb[2]);
+        if (a >= 0.996) return `rgb(${r}, ${g}, ${b})`;
+        const alpha = Math.round(Math.min(1, Math.max(0, a)) * 1000) / 1000;
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    function dmStepAwayFromParent(outRgb, parentMappedBg) {
+        if (!parentMappedBg) return outRgb;
+        const maxDiff = Math.max(
+            Math.abs(outRgb[0] - parentMappedBg[0]),
+            Math.abs(outRgb[1] - parentMappedBg[1]),
+            Math.abs(outRgb[2] - parentMappedBg[2])
+        );
+        if (maxDiff >= 9) return outRgb;
+
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < DM_ELEVATION_RAMP.length; i++) {
+            const c = DM_ELEVATION_RAMP[i];
+            const dist = Math.abs(c[0] - parentMappedBg[0]) + Math.abs(c[1] - parentMappedBg[1]) + Math.abs(c[2] - parentMappedBg[2]);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIdx = i;
+            }
+        }
+        for (let j = bestIdx + 1; j < DM_ELEVATION_RAMP.length; j++) {
+            const cand = DM_ELEVATION_RAMP[j];
+            const d = Math.max(
+                Math.abs(cand[0] - parentMappedBg[0]),
+                Math.abs(cand[1] - parentMappedBg[1]),
+                Math.abs(cand[2] - parentMappedBg[2])
+            );
+            if (d >= 9) return cand;
+        }
+        for (let j = bestIdx - 1; j >= 0; j--) {
+            const cand = DM_ELEVATION_RAMP[j];
+            const d = Math.max(
+                Math.abs(cand[0] - parentMappedBg[0]),
+                Math.abs(cand[1] - parentMappedBg[1]),
+                Math.abs(cand[2] - parentMappedBg[2])
+            );
+            if (d >= 9) return cand;
+        }
+        return DM_ELEVATION_RAMP[Math.min(DM_ELEVATION_RAMP.length - 1, bestIdx + 1)];
+    }
+
+    function dmMapBg(rgba, elevation = 1, isChrome = false, isInteractive = false, opts = null) {
+        if (!rgba) return null;
+        const [r, g, b, a] = rgba;
+        if (a <= 0.004) return null;
+        const { h, s, l } = dmRgbToHsl(r, g, b);
+
+        // Low-alpha dark tint (hover wash / zebra row / soft highlight) -> subtle light wash
+        if (a <= 0.24 && l < 0.28 && s < 0.25) {
+            return [255, 255, 255, Math.min(0.18, Math.max(0.04, a * 1.15))];
+        }
+        // Modal / overlay scrim
+        if (a > 0.24 && a < 0.88 && l < 0.20 && s < 0.25) {
+            return [10, 11, 15, Math.min(0.76, a + 0.08)];
+        }
+
+        const parentMappedBg = opts && opts.parentMappedBg;
+        const shouldSeparate = Boolean(
+            opts && (opts.origDiffersFromParent || isInteractive || opts.isRounded)
+        );
+        const maybeSeparate = (rgb) => {
+            if (a >= 0.7 && parentMappedBg && shouldSeparate && elevation !== 0) {
+                const stepped = dmStepAwayFromParent(rgb, parentMappedBg);
+                return [stepped[0], stepped[1], stepped[2], a];
+            }
+            return [rgb[0], rgb[1], rgb[2], a];
+        };
+
+        // Neutral / near-neutral surfaces -> uniform soft charcoal elevation ramp
+        if (s < 0.16 || (s < 0.28 && (l > 0.86 || l < 0.20))) {
+            let target;
+            if (elevation === 0) target = DM_PALETTE.canvas;
+            else if (elevation === 'control') target = DM_PALETTE.control;
+            else if (elevation === 3) target = DM_PALETTE.overlay;
+            else if (elevation === 2) target = DM_PALETTE.elevated;
+            else target = isChrome ? DM_PALETTE.chrome : DM_PALETTE.surface;
+
+            if (l >= 0.985) {
+                return maybeSeparate(target);
+            }
+            if (l >= 0.72) {
+                const stepped = elevation === 'control'
+                    ? DM_PALETTE.surface
+                    : (elevation <= 1 ? DM_PALETTE.elevated : DM_PALETTE.raised);
+                return maybeSeparate(stepped);
+            }
+            if (l >= 0.35) {
+                const mid = isInteractive ? DM_PALETTE.hover : DM_PALETTE.raised;
+                return maybeSeparate(mid);
+            }
+            // Already dark neutral -> harmonize to uniform theme palette
+            if (elevation === 0) return [DM_PALETTE.canvas[0], DM_PALETTE.canvas[1], DM_PALETTE.canvas[2], a];
+            if (isChrome) return [DM_PALETTE.chrome[0], DM_PALETTE.chrome[1], DM_PALETTE.chrome[2], a];
+            if (elevation === 'control') return maybeSeparate(DM_PALETTE.control);
+            if (elevation === 3) return maybeSeparate(DM_PALETTE.overlay);
+            const darkStep = isInteractive ? DM_PALETTE.raised : (elevation >= 2 ? DM_PALETTE.elevated : DM_PALETTE.surface);
+            return maybeSeparate(darkStep);
+        }
+
+        // Pastel semantic tints (green correct, red wrong, blue info, yellow warning)
+        if (l >= 0.82) {
+            const darkL = (typeof elevation === 'number' && elevation >= 2) ? 0.21 : 0.17;
+            const darkS = Math.min(0.45, Math.max(0.24, s * 0.55));
+            const rgb = dmHslToRgb(h, darkS, darkL);
+            return [rgb[0], rgb[1], rgb[2], a];
+        }
+
+        // Dark chromatic chrome (e.g. #04564D forest-teal navbar) -> unify to soft charcoal
+        if (l < 0.26 && isChrome) {
+            return [DM_PALETTE.chrome[0], DM_PALETTE.chrome[1], DM_PALETTE.chrome[2], a];
+        }
+
+        // Dark interactive buttons inside chrome (e.g. nav circular icon buttons) -> raised charcoal
+        if (l < 0.26 && isInteractive && opts && opts.inChrome) {
+            return [DM_PALETTE.raised[0], DM_PALETTE.raised[1], DM_PALETTE.raised[2], a];
+        }
+
+        // Large non-interactive saturated banners/cards (e.g. green Quiz Intro card) -> comfortable dark tone
+        if (opts && opts.isLargeBlock && !isInteractive && s > 0.35 && l >= 0.32 && l <= 0.65) {
+            const rgb = dmHslToRgb(h, Math.min(s, 0.48), Math.min(l, 0.28));
+            return [rgb[0], rgb[1], rgb[2], a];
+        }
+
+        // Saturated / mid-tone brand buttons, badges, pills, indicators
+        let outL = l;
+        if (outL > 0.68) outL = 0.54;
+        else if (outL < 0.26) outL = 0.28;
+        if (outL !== l) {
+            const rgb = dmHslToRgb(h, s, outL);
+            return [rgb[0], rgb[1], rgb[2], a];
+        }
+        return [r, g, b, a];
+    }
+
+    function dmMapText(rgba, effectiveBgRgb = DM_PALETTE.surface) {
+        if (!rgba) return null;
+        const [r, g, b, a] = rgba;
+        if (a <= 0.004) return null;
+        const bgLum = dmRelLuminance(effectiveBgRgb[0], effectiveBgRgb[1], effectiveBgRgb[2]);
+
+        // Text sitting on a mid-bright/saturated button or badge -> keep high-contrast ink (>= 4.0:1)
+        if (bgLum >= 0.16) {
+            if (dmContrastRatio([r, g, b], effectiveBgRgb) >= 4.0) {
+                return [r, g, b, a];
+            }
+            const darkRatio = dmContrastRatio(DM_PALETTE.darkInk, effectiveBgRgb);
+            const lightRatio = dmContrastRatio([255, 255, 255], effectiveBgRgb);
+            const ink = darkRatio >= lightRatio ? DM_PALETTE.darkInk : [255, 255, 255];
+            return [ink[0], ink[1], ink[2], Math.max(a, 0.92)];
+        }
+
+        const { h, s, l } = dmRgbToHsl(r, g, b);
+        let rgb;
+        let minRatio = 4.8;
+
+        if (s < 0.14) {
+            if (l < 0.28 || l > 0.85) {
+                rgb = DM_PALETTE.textPrimary.slice();
+            } else if (l < 0.48) {
+                rgb = DM_PALETTE.textSecondary.slice();
+            } else {
+                rgb = DM_PALETTE.textMuted.slice();
+                minRatio = 4.5;
+            }
+            // Enforce WCAG contrast against actual resolved background
+            let cur = dmRgbToHsl(rgb[0], rgb[1], rgb[2]);
+            while (dmContrastRatio(rgb, effectiveBgRgb) < minRatio && cur.l < 0.95) {
+                cur.l = Math.min(0.95, cur.l + 0.03);
+                rgb = dmHslToRgb(cur.h, cur.s, cur.l);
+            }
+        } else {
+            let targetL = l < 0.58 ? Math.max(0.66, l + 0.28) : l;
+            const targetS = Math.min(0.88, Math.max(0.45, s));
+            rgb = dmHslToRgb(h, targetS, targetL);
+            while (dmContrastRatio(rgb, effectiveBgRgb) < minRatio && targetL < 0.92) {
+                targetL = Math.min(0.92, targetL + 0.03);
+                rgb = dmHslToRgb(h, targetS, targetL);
+            }
+            if (dmContrastRatio(rgb, effectiveBgRgb) < minRatio) {
+                rgb = [
+                    dmClampByte((rgb[0] + DM_PALETTE.textPrimary[0]) / 2),
+                    dmClampByte((rgb[1] + DM_PALETTE.textPrimary[1]) / 2),
+                    dmClampByte((rgb[2] + DM_PALETTE.textPrimary[2]) / 2),
+                ];
+            }
+        }
+
+        return [rgb[0], rgb[1], rgb[2], a];
+    }
+
+    function dmMapBorder(rgba, effectiveBgRgb = DM_PALETTE.surface) {
+        if (!rgba) return null;
+        const [r, g, b, a] = rgba;
+        if (a <= 0.004) return null;
+        const { h, s, l } = dmRgbToHsl(r, g, b);
+
+        if (s < 0.15) {
+            let candidate = (l > 0.72 || a < 0.25)
+                ? DM_PALETTE.borderSubtle.slice()
+                : DM_PALETTE.borderStrong.slice();
+            let hsl = dmRgbToHsl(candidate[0], candidate[1], candidate[2]);
+            while (dmContrastRatio(candidate, effectiveBgRgb) < 1.32 && hsl.l < 0.44) {
+                hsl.l = Math.min(0.44, hsl.l + 0.03);
+                candidate = dmHslToRgb(hsl.h, hsl.s, hsl.l);
+            }
+            return [candidate[0], candidate[1], candidate[2], a < 0.35 ? Math.max(a, 0.28) : a];
+        }
+
+        let targetL = Math.min(0.62, Math.max(0.38, l < 0.38 ? l + 0.22 : l));
+        const targetS = Math.min(0.68, s);
+        let rgb = dmHslToRgb(h, targetS, targetL);
+        while (dmContrastRatio(rgb, effectiveBgRgb) < 1.45 && targetL < 0.76) {
+            targetL = Math.min(0.76, targetL + 0.04);
+            rgb = dmHslToRgb(h, targetS, targetL);
+        }
+        return [rgb[0], rgb[1], rgb[2], a];
+    }
+
+    function dmMapGradient(bgImage, elevation = 1, isChrome = false) {
+        if (!bgImage || bgImage === 'none' || !bgImage.includes('gradient(')) return null;
+        let changed = false;
+        const mapped = bgImage.replace(DM_COLOR_TOKEN_RE, (tok) => {
+            const parsed = dmParseColor(tok);
+            if (!parsed) return tok;
+            const out = dmMapBg(parsed, elevation, isChrome, false);
+            if (!out) return tok;
+            changed = true;
+            return dmFormatRgba(out, out[3]);
+        });
+        return changed ? mapped : null;
+    }
+
+    function dmMapBoxShadow(shadowStr) {
+        if (!shadowStr || shadowStr === 'none') return null;
+        let changed = false;
+        const mapped = shadowStr.replace(DM_COLOR_TOKEN_RE, (tok) => {
+            const parsed = dmParseColor(tok);
+            if (!parsed) return tok;
+            const [r, g, b, a] = parsed;
+            if (a <= 0.004) return tok;
+            const { s, l } = dmRgbToHsl(r, g, b);
+            if (l > 0.70 && s < 0.2) {
+                changed = true;
+                return dmFormatRgba([255, 255, 255], Math.min(0.10, a * 0.22));
+            }
+            if (s < 0.2 && l < 0.30) {
+                changed = true;
+                return dmFormatRgba([0, 0, 0], Math.min(0.55, Math.max(0.24, a * 1.45)));
+            }
+            return tok;
+        });
+        return changed ? mapped : null;
+    }
+
+    function dmStepHoverColor(rgba) {
+        const [r, g, b, a] = rgba;
+        if (a < 0.25) {
+            return dmFormatRgba([255, 255, 255], Math.min(0.20, a + 0.06));
+        }
+        const { h, s, l } = dmRgbToHsl(r, g, b);
+        const nextL = l < 0.38 ? Math.min(0.44, l + 0.06) : Math.max(0.24, l - 0.06);
+        const rgb = dmHslToRgb(h, s, nextL);
+        return dmFormatRgba(rgb, a);
+    }
+
+    function dmIsExcluded(elNode) {
+        if (!elNode || elNode.nodeType !== 1) return true;
+        const tagUp = elNode.tagName ? elNode.tagName.toUpperCase() : '';
+        if (DM_SKIP_TAGS.has(tagUp) || DM_SVG_NO_TOUCH_TAGS.has(tagUp)) return true;
+        if (elNode.id === '__ul-heroui-host' || elNode.id === MANUAL_BUTTON_ID || elNode.id === 'intercom-container') return true;
+        if (elNode.closest) {
+            if (elNode.closest(`#__ul-heroui-host, #${MANUAL_BUTTON_ID}, .ML__keyboard, .excalidraw, #intercom-container, .intercom-lightweight-app`)) {
+                return true;
+            }
+            if (elNode.namespaceURI === 'http://www.w3.org/2000/svg' &&
+                elNode.closest('defs, mask, clipPath, pattern, marker, filter, linearGradient, radialGradient')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function dmGetAncestorBgRgb(elNode) {
+        let cur = elNode.parentElement;
+        while (cur) {
+            const cached = DM_RESOLVED_BG.get(cur);
+            if (cached) return cached;
+            cur = cur.parentElement;
+        }
+        return DM_PALETTE.canvas;
+    }
+
+    function dmGetAncestorOrigBgRgb(elNode) {
+        let cur = elNode.parentElement;
+        while (cur) {
+            const cached = DM_ORIG_BG.get(cur);
+            if (cached) return cached;
+            cur = cur.parentElement;
+        }
+        return [255, 255, 255];
+    }
+
+    function dmDetectElevation(elNode, cs, isChrome) {
+        const tag = elNode.tagName;
+        if (tag === 'HTML' || tag === 'BODY') return 0;
+        if (DM_CONTROL_TAGS.has(tag)) return 'control';
+        const role = elNode.getAttribute && elNode.getAttribute('role');
+        const testId = elNode.getAttribute && elNode.getAttribute('data-testid');
+        if (role === 'dialog' || role === 'alertdialog' || role === 'menu' || role === 'listbox' || role === 'tooltip' ||
+            (elNode.getAttribute && elNode.getAttribute('aria-modal') === 'true') ||
+            testId === 'notification-dropdown-menu' ||
+            (elNode.classList && elNode.classList.contains('modal-backdrop-triple-padding'))) {
+            return 3;
+        }
+        const pos = cs.position;
+        if ((pos === 'fixed' || pos === 'absolute' || pos === 'sticky') && !isChrome) {
+            const z = parseInt(cs.zIndex, 10);
+            if (Number.isFinite(z) && z >= 10) return 3;
+        }
+        const hasShadow = cs.boxShadow && cs.boxShadow !== 'none';
+        const hasRadius = parseFloat(cs.borderTopLeftRadius) >= 6;
+        if (!isChrome && (hasShadow || hasRadius)) return 2;
+        return 1;
+    }
+
+    function dmClassifyImageElement(img) {
+        if (!img || dmIsExcluded(img)) return;
+        const src = img.currentSrc || img.getAttribute('src') || '';
+        if (!src) return;
+        const cached = DM_IMG_CACHE.get(src);
+        if (cached) {
+            img.setAttribute('data-ul-dm-img', cached);
+            return;
+        }
+        if (!img.complete) {
+            if (!img.dataset.ulDmImgWait) {
+                img.dataset.ulDmImgWait = '1';
+                img.addEventListener('load', () => {
+                    if (!settings.darkMode) return;
+                    delete img.dataset.ulDmImgWait;
+                    dmClassifyImageElement(img);
+                }, { once: true });
+            }
+            return;
+        }
+        if (!img.naturalWidth || !img.naturalHeight) return;
+
+        let mode = null;
+        try {
+            const canvas = document.createElement('canvas');
+            canvas.width = 24;
+            canvas.height = 24;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+                ctx.drawImage(img, 0, 0, 24, 24);
+                const data = ctx.getImageData(0, 0, 24, 24).data;
+                let transparentCount = 0;
+                let nearBlackOpaque = 0;
+                let whiteOpaque = 0;
+                let colorOpaque = 0;
+                let total = 0;
+                for (let i = 0; i < data.length; i += 4) {
+                    total++;
+                    const a = data[i + 3];
+                    if (a < 40) { transparentCount++; continue; }
+                    const r = data[i], g = data[i + 1], b = data[i + 2];
+                    const max = Math.max(r, g, b);
+                    const min = Math.min(r, g, b);
+                    if (max - min > 38) colorOpaque++;
+                    else if (max < 52 && (max - min) < 16) nearBlackOpaque++;
+                    else if (min > 225) whiteOpaque++;
+                }
+                const transRatio = transparentCount / total;
+                const opaque = total - transparentCount;
+                if (opaque > 0) {
+                    if (transRatio > 0.25 && nearBlackOpaque / opaque > 0.72 &&
+                        whiteOpaque / opaque < 0.05 && colorOpaque / opaque < 0.08) {
+                        mode = 'invert';
+                    } else if (img.naturalWidth >= 140 && img.naturalHeight >= 80 &&
+                        transRatio > 0.25 && nearBlackOpaque / opaque > 0.35 &&
+                        colorOpaque / opaque >= 0.08 && whiteOpaque / opaque < 0.05) {
+                        mode = 'plate';
+                    } else if (whiteOpaque / total > 0.68 && colorOpaque / total < 0.20) {
+                        mode = 'dim';
+                    } else {
+                        mode = 'photo';
+                    }
+                }
+            }
+        } catch {
+            // Tainted cross-origin image: infer safely from URL / class metadata
+            const hint = `${src} ${img.className || ''} ${img.alt || ''}`.toLowerCase();
+            const inChrome = Boolean(img.closest && img.closest('nav, header, footer'));
+            if (!inChrome && /\.(?:svg)(?:$|\?)|(?:latex|katex|mathjax|equation|formula|tex)/i.test(hint)) {
+                mode = 'invert';
+            } else {
+                mode = 'photo';
+            }
+        }
+
+        if (mode) {
+            DM_IMG_CACHE.set(src, mode);
+            if (DM_IMG_CACHE.size > 400) {
+                const firstKey = DM_IMG_CACHE.keys().next().value;
+                DM_IMG_CACHE.delete(firstKey);
+            }
+            img.setAttribute('data-ul-dm-img', mode);
+            img.setAttribute('data-ul-dm', '1');
+        }
+    }
+
+    function dmClearElementProps(elNode) {
+        const attrs = [
+            'data-ul-dm', 'data-ul-dm-bg', 'data-ul-dm-bg-h', 'data-ul-dm-fg',
+            'data-ul-dm-bd', 'data-ul-dm-bdt', 'data-ul-dm-bdr', 'data-ul-dm-bdb', 'data-ul-dm-bdl',
+            'data-ul-dm-bgimg', 'data-ul-dm-sh', 'data-ul-dm-rim',
+            'data-ul-dm-fill', 'data-ul-dm-stroke', 'data-ul-dm-img', 'data-ul-dm-img-wait',
+        ];
+        for (let i = 0; i < attrs.length; i++) elNode.removeAttribute(attrs[i]);
+        const props = [
+            '--ul-dm-bg', '--ul-dm-bg-h', '--ul-dm-fg',
+            '--ul-dm-bd', '--ul-dm-bdt', '--ul-dm-bdr', '--ul-dm-bdb', '--ul-dm-bdl',
+            '--ul-dm-bgimg', '--ul-dm-sh', '--ul-dm-fill', '--ul-dm-stroke',
+        ];
+        for (let i = 0; i < props.length; i++) elNode.style.removeProperty(props[i]);
+        elNode.classList.remove('ul-dm-probe');
+    }
+
+    function dmApplyRuleProp(elNode, attrName, varName, val, touchedVars) {
+        if (val) {
+            elNode.style.setProperty(varName, val);
+            elNode.setAttribute(attrName, '1');
+            touchedVars.push(varName);
+        } else {
+            elNode.removeAttribute(attrName);
+            elNode.style.removeProperty(varName);
+        }
+    }
+
+    function dmProcessBatch(elements) {
+        if (!settings.darkMode || !elements || elements.length === 0) return;
+
+        const filtered = [];
+        for (let i = 0; i < elements.length; i++) {
+            const elNode = elements[i];
+            if (!elNode || !elNode.isConnected || dmIsExcluded(elNode)) continue;
+            filtered.push(elNode);
+        }
+        if (filtered.length === 0) return;
+
+        // Phase 1: Add probe class (clears our override vars via CSS selector without inline thrash)
+        for (let i = 0; i < filtered.length; i++) {
+            filtered[i].classList.add('ul-dm-probe');
+        }
+
+        // Phase 2: Single batched style read pass
+        const snapshots = new Array(filtered.length);
+        for (let i = 0; i < filtered.length; i++) {
+            const elNode = filtered[i];
+            const cs = getComputedStyle(elNode);
+            const tag = elNode.tagName;
+            const isSvgNode = elNode.namespaceURI === 'http://www.w3.org/2000/svg';
+            const isSvgShape = isSvgNode && DM_SVG_SHAPES.has(tag.toLowerCase());
+            const isChrome = DM_CHROME_TAGS.has(tag) || Boolean(
+                elNode.getAttribute && /^(?:navigation|banner)$/i.test(elNode.getAttribute('role') || '')
+            );
+            const role = elNode.getAttribute ? elNode.getAttribute('role') : '';
+            const isInteractive = DM_INTERACTIVE_TAGS.has(tag) || DM_CONTROL_TAGS.has(tag) ||
+                role === 'button' || role === 'menuitem' || role === 'tab' || role === 'switch';
+            const inChrome = !isChrome && Boolean(elNode.closest && elNode.closest('nav, header, aside, footer'));
+            const elevation = dmDetectElevation(elNode, cs, isChrome);
+            const isRounded = parseFloat(cs.borderTopLeftRadius) >= 6;
+            const isFaStackBg = Boolean(elNode.classList && elNode.classList.contains('fa-stack-2x'));
+            const isFaStackFg = Boolean(elNode.classList && elNode.classList.contains('fa-stack-1x'));
+
+            let isLargeBlock = false;
+            if (!isSvgNode && !isChrome && !isInteractive && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent') {
+                try {
+                    const br = elNode.getBoundingClientRect();
+                    isLargeBlock = br.width >= 240 && br.height >= 140;
+                } catch {}
+            }
+
+            let rectW = 0, rectH = 0, svgParentW = 0, svgParentH = 0;
+            if (isSvgShape && tag.toLowerCase() === 'rect') {
+                try {
+                    const r = elNode.getBoundingClientRect();
+                    const owner = elNode.ownerSVGElement;
+                    const sr = owner ? owner.getBoundingClientRect() : null;
+                    rectW = r.width; rectH = r.height;
+                    svgParentW = sr ? sr.width : 0; svgParentH = sr ? sr.height : 0;
+                } catch {}
+            }
+
+            snapshots[i] = {
+                el: elNode,
+                tag,
+                role,
+                isSvgNode,
+                isSvgShape,
+                isChrome,
+                inChrome,
+                isInteractive,
+                isRounded,
+                isLargeBlock,
+                isFaStackBg,
+                isFaStackFg,
+                elevation,
+                bgColor: cs.backgroundColor,
+                color: cs.color,
+                bgImage: cs.backgroundImage,
+                boxShadow: cs.boxShadow,
+                bdT: cs.borderTopColor,
+                bdR: cs.borderRightColor,
+                bdB: cs.borderBottomColor,
+                bdL: cs.borderLeftColor,
+                bwT: parseFloat(cs.borderTopWidth) || 0,
+                bwR: parseFloat(cs.borderRightWidth) || 0,
+                bwB: parseFloat(cs.borderBottomWidth) || 0,
+                bwL: parseFloat(cs.borderLeftWidth) || 0,
+                bsT: cs.borderTopStyle,
+                bsR: cs.borderRightStyle,
+                bsB: cs.borderBottomStyle,
+                bsL: cs.borderLeftStyle,
+                fill: isSvgShape ? cs.fill : '',
+                stroke: isSvgShape ? cs.stroke : '',
+                rectW, rectH, svgParentW, svgParentH,
+            };
+        }
+
+        // Phase 3: Remove probe class and apply computed theme tokens
+        for (let i = 0; i < snapshots.length; i++) {
+            const snap = snapshots[i];
+            const elNode = snap.el;
+            elNode.classList.remove('ul-dm-probe');
+
+            if (snap.tag === 'IMG') {
+                dmClassifyImageElement(elNode);
+            }
+
+            const parentBg = dmGetAncestorBgRgb(elNode);
+            const parentOrigBg = dmGetAncestorOrigBgRgb(elNode);
+            const parsedBg = dmParseColor(snap.bgColor);
+            let origDiffersFromParent = false;
+            if (parsedBg && parsedBg[3] > 0.004) {
+                const origComp = dmCompositeOver(parsedBg, parentOrigBg);
+                DM_ORIG_BG.set(elNode, origComp);
+                const origDiff = Math.max(
+                    Math.abs(origComp[0] - parentOrigBg[0]),
+                    Math.abs(origComp[1] - parentOrigBg[1]),
+                    Math.abs(origComp[2] - parentOrigBg[2])
+                );
+                origDiffersFromParent = origDiff >= 6;
+            } else {
+                DM_ORIG_BG.set(elNode, parentOrigBg);
+            }
+            const mappedBg = dmMapBg(parsedBg, snap.elevation, snap.isChrome, snap.isInteractive, {
+                parentMappedBg: parentBg,
+                origDiffersFromParent,
+                isLargeBlock: snap.isLargeBlock,
+                isRounded: snap.isRounded,
+                inChrome: snap.inChrome,
+            });
+            let effectiveBg = parentBg;
+            if (mappedBg) {
+                effectiveBg = dmCompositeOver(mappedBg, parentBg);
+            }
+            DM_RESOLVED_BG.set(elNode, effectiveBg);
+
+            const touched = [];
+            let bgOut = null;
+            let bgHoverOut = null;
+
+            if (mappedBg) {
+                bgOut = dmFormatRgba(mappedBg, mappedBg[3]);
+                if (snap.isInteractive) {
+                    bgHoverOut = dmStepHoverColor(mappedBg);
+                }
+            } else if (DM_CONTROL_TAGS.has(snap.tag)) {
+                // Native input/textarea/select with transparent bg -> ensure clean dark well
+                bgOut = dmFormatRgba(DM_PALETTE.control, 1);
+                effectiveBg = DM_PALETTE.control;
+                DM_RESOLVED_BG.set(elNode, effectiveBg);
+            }
+
+            dmApplyRuleProp(elNode, 'data-ul-dm-bg', '--ul-dm-bg', bgOut, touched);
+            dmApplyRuleProp(elNode, 'data-ul-dm-bg-h', '--ul-dm-bg-h', bgHoverOut, touched);
+
+            // Text color & FontAwesome stacked icon badge contrast
+            if (!snap.isSvgNode || snap.tag.toLowerCase() === 'text' || snap.tag.toLowerCase() === 'tspan') {
+                const parsedFg = dmParseColor(snap.color);
+                let mappedFg = null;
+                if (snap.isFaStackBg && parsedFg) {
+                    mappedFg = dmMapBg(parsedFg, 2, false, false, {
+                        parentMappedBg: effectiveBg,
+                        origDiffersFromParent: true,
+                        isRounded: true,
+                    });
+                    if (mappedFg && elNode.parentElement) {
+                        DM_FA_STACK_BG.set(elNode.parentElement, dmCompositeOver(mappedFg, effectiveBg));
+                    }
+                } else if (snap.isFaStackFg && elNode.parentElement && DM_FA_STACK_BG.has(elNode.parentElement)) {
+                    mappedFg = dmMapText(parsedFg, DM_FA_STACK_BG.get(elNode.parentElement));
+                } else {
+                    mappedFg = dmMapText(parsedFg, effectiveBg);
+                }
+                dmApplyRuleProp(elNode, 'data-ul-dm-fg', '--ul-dm-fg', mappedFg ? dmFormatRgba(mappedFg, mappedFg[3]) : null, touched);
+            }
+
+            // Gradients
+            const gradOut = dmMapGradient(snap.bgImage, snap.elevation, snap.isChrome);
+            dmApplyRuleProp(elNode, 'data-ul-dm-bgimg', '--ul-dm-bgimg', gradOut, touched);
+
+            // Borders (per-side if sides differ, uniform shorthand if identical)
+            const hasT = snap.bwT > 0 && snap.bsT !== 'none';
+            const hasR = snap.bwR > 0 && snap.bsR !== 'none';
+            const hasB = snap.bwB > 0 && snap.bsB !== 'none';
+            const hasL = snap.bwL > 0 && snap.bsL !== 'none';
+            if (hasT || hasR || hasB || hasL) {
+                const sameRaw = snap.bdT === snap.bdR && snap.bdR === snap.bdB && snap.bdB === snap.bdL;
+                if (sameRaw && hasT && hasR && hasB && hasL) {
+                    const mb = dmMapBorder(dmParseColor(snap.bdT), effectiveBg);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bd', '--ul-dm-bd', mb ? dmFormatRgba(mb, mb[3]) : null, touched);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdt', '--ul-dm-bdt', null, touched);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdr', '--ul-dm-bdr', null, touched);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdb', '--ul-dm-bdb', null, touched);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdl', '--ul-dm-bdl', null, touched);
+                } else {
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bd', '--ul-dm-bd', null, touched);
+                    const mapSide = (has, raw) => {
+                        if (!has) return null;
+                        const mb = dmMapBorder(dmParseColor(raw), effectiveBg);
+                        return mb ? dmFormatRgba(mb, mb[3]) : null;
+                    };
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdt', '--ul-dm-bdt', mapSide(hasT, snap.bdT), touched);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdr', '--ul-dm-bdr', mapSide(hasR, snap.bdR), touched);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdb', '--ul-dm-bdb', mapSide(hasB, snap.bdB), touched);
+                    dmApplyRuleProp(elNode, 'data-ul-dm-bdl', '--ul-dm-bdl', mapSide(hasL, snap.bdL), touched);
+                }
+            } else {
+                dmApplyRuleProp(elNode, 'data-ul-dm-bd', '--ul-dm-bd', null, touched);
+                dmApplyRuleProp(elNode, 'data-ul-dm-bdt', '--ul-dm-bdt', null, touched);
+                dmApplyRuleProp(elNode, 'data-ul-dm-bdr', '--ul-dm-bdr', null, touched);
+                dmApplyRuleProp(elNode, 'data-ul-dm-bdb', '--ul-dm-bdb', null, touched);
+                dmApplyRuleProp(elNode, 'data-ul-dm-bdl', '--ul-dm-bdl', null, touched);
+            }
+
+            // Box shadows & elevated rim separation so borderless cards/chips never blend in
+            const shadowOut = dmMapBoxShadow(snap.boxShadow);
+            dmApplyRuleProp(elNode, 'data-ul-dm-sh', '--ul-dm-sh', shadowOut, touched);
+            const isBorderless = !hasT && !hasR && !hasB && !hasL;
+            const hasVisibleShadow = Boolean(snap.boxShadow && snap.boxShadow !== 'none');
+            let rimMode = null;
+            if (isBorderless && mappedBg && (snap.elevation === 2 || snap.elevation === 3)) {
+                if (hasVisibleShadow && (!shadowOut || !shadowOut.includes('inset'))) {
+                    rimMode = '1';
+                } else if (snap.isRounded && !snap.isChrome) {
+                    rimMode = 'soft';
+                }
+            }
+            if (rimMode) elNode.setAttribute('data-ul-dm-rim', rimMode);
+            else elNode.removeAttribute('data-ul-dm-rim');
+
+            // SVG shape fill & stroke adaptation (tracks, gridlines, Victory chart axes/labels, default black fills)
+            if (snap.isSvgShape) {
+                const tagLower = snap.tag.toLowerCase();
+                const isFullSvgBgRect = tagLower === 'rect' &&
+                    snap.svgParentW > 0 && snap.svgParentH > 0 &&
+                    snap.rectW >= snap.svgParentW * 0.85 && snap.rectH >= snap.svgParentH * 0.85;
+
+                const parsedFill = (snap.fill && !snap.fill.startsWith('url(')) ? dmParseColor(snap.fill) : null;
+                let fillOut = null;
+                if (parsedFill && parsedFill[3] > 0.004) {
+                    const hslF = dmRgbToHsl(parsedFill[0], parsedFill[1], parsedFill[2]);
+                    if (isFullSvgBgRect && hslF.l > 0.85 && hslF.s < 0.16) {
+                        fillOut = dmFormatRgba(DM_PALETTE.elevated, parsedFill[3]);
+                    } else if (hslF.l < 0.42) {
+                        const mf = dmMapText(parsedFill, effectiveBg);
+                        if (mf) fillOut = dmFormatRgba(mf, mf[3]);
+                    }
+                }
+                dmApplyRuleProp(elNode, 'data-ul-dm-fill', '--ul-dm-fill', fillOut, touched);
+
+                const parsedStroke = (snap.stroke && !snap.stroke.startsWith('url(')) ? dmParseColor(snap.stroke) : null;
+                let strokeOut = null;
+                if (parsedStroke && parsedStroke[3] > 0.004) {
+                    const hslS = dmRgbToHsl(parsedStroke[0], parsedStroke[1], parsedStroke[2]);
+                    if (hslS.l > 0.78 && hslS.s < 0.14) {
+                        // Light ring track (#F2F2F2) & chart gridlines (rgb(221,221,221))
+                        strokeOut = dmFormatRgba(DM_PALETTE.borderSubtle, parsedStroke[3]);
+                    } else if (hslS.l < 0.42) {
+                        if (tagLower === 'line' && snap.role === 'presentation' && hslS.s < 0.15) {
+                            strokeOut = dmFormatRgba(DM_PALETTE.textMuted, parsedStroke[3]);
+                        } else {
+                            const ms = dmMapText(parsedStroke, effectiveBg);
+                            if (ms) strokeOut = dmFormatRgba(ms, ms[3]);
+                        }
+                    }
+                }
+                dmApplyRuleProp(elNode, 'data-ul-dm-stroke', '--ul-dm-stroke', strokeOut, touched);
+            }
+
+            if (touched.length > 0 || rimMode || elNode.hasAttribute('data-ul-dm-img')) {
+                elNode.setAttribute('data-ul-dm', '1');
+            } else {
+                elNode.removeAttribute('data-ul-dm');
+            }
+        }
+
+        // Discard our own attribute/class mutations so observer never loops
+        if (uiState.darkObserver && uiState.darkObserverConnected) {
+            try { uiState.darkObserver.takeRecords(); } catch {}
+        }
+    }
+
+    let dmHasNewMount = false;
+
+    function dmCollectSubtree(rootNode, setOut, maxCount = Infinity) {
+        if (!rootNode || rootNode.nodeType !== 1 || dmIsExcluded(rootNode)) return;
+        setOut.add(rootNode);
+        if (rootNode.querySelectorAll && maxCount > 0) {
+            const desc = rootNode.querySelectorAll('*');
+            const limit = Math.min(desc.length, maxCount);
+            for (let i = 0; i < limit; i++) {
+                const d = desc[i];
+                if (!dmIsExcluded(d)) setOut.add(d);
+            }
+        }
+    }
+
+    function dmFlushPending() {
+        uiState.darkModeRaf = null;
+        if (!settings.darkMode || !uiState.darkPendingNodes || uiState.darkPendingNodes.size === 0) return;
+        const batch = Array.from(uiState.darkPendingNodes);
+        uiState.darkPendingNodes.clear();
+        const hadMount = dmHasNewMount;
+        dmHasNewMount = false;
+        // Process parents before descendants so DM_RESOLVED_BG flows top-down
+        batch.sort((a, b) => {
+            if (a === b) return 0;
+            const pos = a.compareDocumentPosition ? a.compareDocumentPosition(b) : 0;
+            if (pos & 16) return -1; // b inside a -> a first
+            if (pos & 8) return 1;   // a inside b -> b first
+            return 0;
+        });
+        dmProcessBatch(batch);
+        if (hadMount) schedulePseudoSheetSync();
+    }
+
+    function scheduleDarkModeScan(rootNode) {
+        if (!settings.darkMode) return;
+        const target = rootNode || document.documentElement;
+        if (!target) return;
+        if (!uiState.darkPendingNodes) uiState.darkPendingNodes = new Set();
+        dmCollectSubtree(target, uiState.darkPendingNodes);
+        if (!uiState.darkModeRaf && uiState.darkPendingNodes.size > 0) {
+            uiState.darkModeRaf = requestAnimationFrame(dmFlushPending);
+        }
+    }
+
+    function dmTransformDeclColor(prop, val) {
+        const lower = val.toLowerCase();
+        if (lower.includes('var(--')) {
+            // Tailwind rgb(R G B / var(--tw-...)) pattern
+            if (!/\brgba?\(\s*\d+\s+\d+\s+\d+\s*\/\s*var\(/i.test(val)) return null;
+        }
+        if (prop === 'box-shadow') return dmMapBoxShadow(val);
+        if (prop === 'background-image') return dmMapGradient(val, 1, false);
+        if (prop === 'background' && val.includes('gradient(')) {
+            return dmMapGradient(val, 1, false);
+        }
+
+        let changed = false;
+        const replaced = val.replace(/\b(?:rgba?|hsla?)\((?:[^()]+|\([^)]*\))*\)|#[0-9a-fA-F]{3,8}\b|\b(?:white|black|transparent|silver|gray|grey|lightgray|lightgrey|darkgray|darkgrey)\b/gi, (tok) => {
+            // Handle Tailwind rgb(R G B / var(--tw-bg-opacity))
+            const twMatch = tok.match(/^rgba?\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*(var\([^)]+\))\s*\)$/i);
+            if (twMatch) {
+                const rgb = [Number(twMatch[1]), Number(twMatch[2]), Number(twMatch[3]), 1];
+                const mapped = (prop === 'color' || prop === 'fill' || prop === 'stroke')
+                    ? dmMapText(rgb, DM_PALETTE.surface)
+                    : (prop.includes('border') || prop === 'outline-color')
+                        ? dmMapBorder(rgb, DM_PALETTE.surface)
+                        : dmMapBg(rgb, 1, false, false);
+                if (!mapped) return tok;
+                changed = true;
+                return `rgb(${mapped[0]} ${mapped[1]} ${mapped[2]} / ${twMatch[4]})`;
+            }
+            const parsed = dmParseColor(tok);
+            if (!parsed) return tok;
+            const mapped = (prop === 'color' || prop === 'fill' || prop === 'stroke')
+                ? dmMapText(parsed, DM_PALETTE.surface)
+                : (prop.includes('border') || prop === 'outline-color')
+                    ? dmMapBorder(parsed, DM_PALETTE.surface)
+                    : dmMapBg(parsed, 1, false, false);
+            if (!mapped) return tok;
+            changed = true;
+            return dmFormatRgba(mapped, mapped[3]);
+        });
+        return changed ? replaced : null;
+    }
+
+    function dmScopeSelector(selectorText) {
+        return selectorText
+            .split(',')
+            .map((part) => {
+                const s = part.trim();
+                if (!s) return '';
+                if (/^html\b/i.test(s)) return s.replace(/^html\b/i, 'html.ul-dark-mode');
+                return `html.ul-dark-mode ${s}`;
+            })
+            .filter(Boolean)
+            .join(', ');
+    }
+
+    function dmCollectPseudoRulesFromList(ruleList, outRules) {
+        if (!ruleList) return;
+        for (let i = 0; i < ruleList.length; i++) {
+            const rule = ruleList[i];
+            if (!rule) continue;
+            if (rule.type === 1 && rule.selectorText && DM_PSEUDO_RE.test(rule.selectorText)) {
+                if (rule.selectorText.includes('#__ul-heroui-host') || rule.selectorText.includes(MANUAL_BUTTON_ID)) continue;
+                const decls = [];
+                const st = rule.style;
+                if (!st) continue;
+                for (let j = 0; j < DM_PSEUDO_PROPS.length; j++) {
+                    const [prop] = DM_PSEUDO_PROPS[j];
+                    const raw = st.getPropertyValue(prop);
+                    if (!raw) continue;
+                    const mapped = dmTransformDeclColor(prop, raw);
+                    if (mapped) decls.push(`${prop}: ${mapped} !important;`);
+                }
+                if (decls.length > 0) {
+                    const scoped = dmScopeSelector(rule.selectorText);
+                    if (scoped) outRules.push(`${scoped} { ${decls.join(' ')} }`);
+                }
+            } else if (rule.cssRules) {
+                // Handle @media, @supports, @layer
+                const nested = [];
+                dmCollectPseudoRulesFromList(rule.cssRules, nested);
+                if (nested.length > 0) {
+                    if (rule.conditionText) {
+                        const kw = rule.type === 4 ? '@media' : '@supports';
+                        outRules.push(`${kw} ${rule.conditionText} { ${nested.join('\n')} }`);
+                    } else {
+                        outRules.push(...nested);
+                    }
+                }
+            }
+        }
+    }
+
+    function syncPseudoStylesheets() {
+        if (!settings.darkMode) return;
+        const root = document.head || document.documentElement;
+        if (!root) return;
+        let pseudoStyle = document.getElementById(DARK_MODE_PSEUDO_ID);
+        if (!pseudoStyle) {
+            pseudoStyle = document.createElement('style');
+            pseudoStyle.id = DARK_MODE_PSEUDO_ID;
+            root.appendChild(pseudoStyle);
+        }
+        try {
+            const sheets = document.styleSheets;
+            let totalRules = 0;
+            const outRules = [];
+            for (let i = 0; i < sheets.length; i++) {
+                const sheet = sheets[i];
+                const ownerId = sheet.ownerNode && sheet.ownerNode.id;
+                if (ownerId === DARK_MODE_STYLE_ID || ownerId === DARK_MODE_PSEUDO_ID || ownerId === `${MANUAL_BUTTON_ID}-style`) {
+                    continue;
+                }
+                let rules;
+                try { rules = sheet.cssRules; } catch { continue; }
+                if (!rules) continue;
+                totalRules += rules.length;
+                dmCollectPseudoRulesFromList(rules, outRules);
+            }
+            if (totalRules === dmLastPseudoCount && pseudoStyle.textContent) return;
+            dmLastPseudoCount = totalRules;
+            pseudoStyle.textContent = outRules.join('\n');
+        } catch {}
+    }
+
+    function schedulePseudoSheetSync() {
+        if (!settings.darkMode) return;
+        if (uiState.darkPseudoTimer) clearTimeout(uiState.darkPseudoTimer);
+        uiState.darkPseudoTimer = setTimeout(() => {
+            uiState.darkPseudoTimer = null;
+            syncPseudoStylesheets();
+        }, 120);
+    }
 
     function ensureDarkModeStyles() {
         try {
@@ -1534,33 +2766,225 @@
             const style = document.createElement('style');
             style.id = DARK_MODE_STYLE_ID;
             style.textContent = `
-            html.ul-dark-mode,
-            html.ul-dark-mode body { background-color: ${DARK_BASE_COLOR} !important; }
-            html.ul-dark-mode #root {
-                filter: invert(${PARENT_INVERT}) hue-rotate(180deg);
-                background-color: ${DARK_PRE_INVERT_BG} !important;
-                min-height: 100vh;
+            html.ul-dark-mode {
+                color-scheme: dark;
+                background-color: #18191e !important;
+                color: #eceef2;
+                --bs-body-bg: #18191e;
+                --bs-body-color: #eceef2;
+                --bs-secondary-bg: #262931;
+                --bs-tertiary-bg: #1f2127;
+                --bs-border-color: #343844;
+                --bs-link-color: #6ea8fe;
+                --bs-link-hover-color: #93c5fd;
+                --base-color: #262931;
+                --highlight-color: #323744;
+                --ck-content-font-color: #eceef2;
+                --ck-content-color-image-caption-background: #262931;
+                --ck-content-color-image-caption-text: #b4b9c6;
+                --ck-content-highlight-marker-yellow: rgba(253, 253, 119, 0.28);
+                --ck-content-highlight-marker-green: rgba(98, 249, 98, 0.25);
+                --ck-content-highlight-marker-pink: rgba(252, 120, 153, 0.28);
+                --ck-content-highlight-marker-blue: rgba(114, 204, 253, 0.28);
+                --ck-content-highlight-pen-red: #ff6b7a;
+                --ck-content-highlight-pen-green: #58d673;
+                --tooltip-background-color: #2b2f39;
+                --tooltip-border: 1px solid #454b5a;
+                --tooltip-color: #eceef2;
             }
-            html.ul-dark-mode #root nav {
-                filter: invert(1) hue-rotate(180deg) contrast(${CHILD_CONTRAST});
+            html.ul-dark-mode body {
+                background-color: #18191e !important;
+                color: #eceef2;
             }
-            html.ul-dark-mode #root nav img,
-            html.ul-dark-mode #root nav picture,
-            html.ul-dark-mode #root nav video,
-            html.ul-dark-mode #root nav iframe,
-            html.ul-dark-mode #root nav canvas,
-            html.ul-dark-mode #root nav embed,
-            html.ul-dark-mode #root nav object,
-            html.ul-dark-mode #root nav svg { filter: none; }
-            html.ul-dark-mode #root img,
-            html.ul-dark-mode #root video,
-            html.ul-dark-mode #root picture,
-            html.ul-dark-mode #root iframe,
-            html.ul-dark-mode #root canvas,
-            html.ul-dark-mode #root embed,
-            html.ul-dark-mode #root object,
-            html.ul-dark-mode #root svg[role="img"] {
-                filter: invert(1) hue-rotate(180deg) contrast(${CHILD_CONTRAST});
+            html.ul-dark-mode nav {
+                border-bottom: 1px solid #2c303c !important;
+            }
+            html.ul-dark-mode ::selection {
+                background-color: color-mix(in srgb, var(--ul-accent, #007aff) 38%, transparent);
+                color: #ffffff;
+            }
+            html.ul-dark-mode input::placeholder,
+            html.ul-dark-mode textarea::placeholder {
+                color: #8c93a4 !important;
+                opacity: 1 !important;
+            }
+            html.ul-dark-mode input:-webkit-autofill,
+            html.ul-dark-mode textarea:-webkit-autofill,
+            html.ul-dark-mode select:-webkit-autofill {
+                -webkit-text-fill-color: #eceef2 !important;
+                box-shadow: 0 0 0 1000px #1b1d23 inset !important;
+                caret-color: #eceef2 !important;
+            }
+            html.ul-dark-mode select option,
+            html.ul-dark-mode select optgroup {
+                background-color: #1f2127;
+                color: #eceef2;
+            }
+            html.ul-dark-mode hr {
+                border-color: rgba(255, 255, 255, 0.14) !important;
+            }
+            html.ul-dark-mode code,
+            html.ul-dark-mode pre,
+            html.ul-dark-mode kbd {
+                background-color: #16181d !important;
+                color: #e6e8ee !important;
+                border-color: #343844 !important;
+            }
+            html.ul-dark-mode iframe {
+                color-scheme: normal;
+            }
+            html.ul-dark-mode .ck-content {
+                color: #eceef2 !important;
+            }
+            html.ul-dark-mode .ck-content table td,
+            html.ul-dark-mode .ck-content table th {
+                border-color: #3a3f4e !important;
+            }
+            html.ul-dark-mode .ck-content blockquote {
+                border-left-color: #454b5a !important;
+                color: #b4b9c6 !important;
+            }
+            html.ul-dark-mode math-field {
+                background-color: #1c272e !important;
+                border-color: #3da8b8 !important;
+                color: #eceef2 !important;
+                --caret-color: #5cd4e2;
+                --selection-background-color: rgba(92, 212, 226, 0.30);
+                --placeholder-color: #7c97a6;
+                --placeholder-opacity: 0.75;
+            }
+            html.ul-dark-mode math-field::part(container) {
+                background-color: #1c272e !important;
+                color: #eceef2 !important;
+            }
+            html.ul-dark-mode math-field::part(content) {
+                color: #eceef2 !important;
+            }
+            html.ul-dark-mode .ML__latex {
+                color: #eceef2;
+            }
+            html.ul-dark-mode .ML__caret {
+                background-color: #5cd4e2 !important;
+            }
+            html.ul-dark-mode .ML__shape_ol {
+                -webkit-text-stroke-color: #eceef2 !important;
+                text-stroke-color: #eceef2 !important;
+            }
+            html.ul-dark-mode .ML__emph {
+                color: #ff7b6b !important;
+            }
+            html.ul-dark-mode .ML__emph .ML__emph {
+                color: #5cd4e2 !important;
+            }
+            html.ul-dark-mode .ML__highlight {
+                background-color: rgba(92, 212, 226, 0.22) !important;
+                color: #eceef2 !important;
+            }
+            html.ul-dark-mode .ML__error {
+                background-color: rgba(255, 82, 108, 0.16) !important;
+                color: #ff7589 !important;
+            }
+            html.ul-dark-mode .ML__keyboard {
+                border-top: 1px solid #343844;
+            }
+            html.ul-dark-mode progress,
+            html.ul-dark-mode progress::-webkit-progress-bar {
+                background-color: #2b2f3a !important;
+            }
+            html.ul-dark-mode media-controller {
+                --media-control-background: rgba(24, 25, 30, 0.80);
+                --media-control-hover-background: rgba(43, 47, 57, 0.92);
+                --media-icon-color: #eceef2;
+                --media-text-color: #eceef2;
+            }
+            html.ul-dark-mode video[data-testid="video"] {
+                filter: brightness(0.92);
+            }
+            html.ul-dark-mode .katex,
+            html.ul-dark-mode .MathJax,
+            html.ul-dark-mode mjx-container,
+            html.ul-dark-mode math {
+                color: #eceef2 !important;
+            }
+            html.ul-dark-mode .katex .frac-line,
+            html.ul-dark-mode .katex .overline-line,
+            html.ul-dark-mode .katex .underline-line,
+            html.ul-dark-mode .katex .rule {
+                border-color: currentColor !important;
+                background-color: currentColor !important;
+            }
+            html.ul-dark-mode ::-webkit-scrollbar {
+                width: 8px;
+                height: 8px;
+            }
+            html.ul-dark-mode ::-webkit-scrollbar-track {
+                background: #18191e;
+            }
+            html.ul-dark-mode ::-webkit-scrollbar-thumb {
+                background: #343844;
+                border-radius: 9999px;
+            }
+            html.ul-dark-mode ::-webkit-scrollbar-thumb:hover {
+                background: #454b5a;
+            }
+            .ul-dm-probe {
+                transition: none !important;
+            }
+            html.ul-dark-mode [data-ul-dm-bg]:not(.ul-dm-probe) {
+                background-color: var(--ul-dm-bg) !important;
+            }
+            html.ul-dark-mode :where([data-ul-dm-bg-h]):not(.ul-dm-probe):hover:not(:disabled) {
+                background-color: var(--ul-dm-bg-h) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-fg]:not(.ul-dm-probe) {
+                color: var(--ul-dm-fg) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-bd]:not(.ul-dm-probe) {
+                border-color: var(--ul-dm-bd) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-bdt]:not(.ul-dm-probe) {
+                border-top-color: var(--ul-dm-bdt) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-bdr]:not(.ul-dm-probe) {
+                border-right-color: var(--ul-dm-bdr) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-bdb]:not(.ul-dm-probe) {
+                border-bottom-color: var(--ul-dm-bdb) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-bdl]:not(.ul-dm-probe) {
+                border-left-color: var(--ul-dm-bdl) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-bgimg]:not(.ul-dm-probe) {
+                background-image: var(--ul-dm-bgimg) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-sh]:not(.ul-dm-probe) {
+                box-shadow: var(--ul-dm-sh) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-rim="1"]:not(.ul-dm-probe) {
+                box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 6px 20px rgba(0, 0, 0, 0.36) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-rim="soft"]:not(.ul-dm-probe) {
+                box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-fill]:not(.ul-dm-probe) {
+                fill: var(--ul-dm-fill) !important;
+            }
+            html.ul-dark-mode [data-ul-dm-stroke]:not(.ul-dm-probe) {
+                stroke: var(--ul-dm-stroke) !important;
+            }
+            html.ul-dark-mode img[data-ul-dm-img="invert"] {
+                filter: invert(0.92) hue-rotate(180deg) !important;
+            }
+            html.ul-dark-mode img[data-ul-dm-img="plate"] {
+                background-color: #e8eaef !important;
+                border-radius: 6px;
+                padding: 3px;
+            }
+            html.ul-dark-mode img[data-ul-dm-img="dim"] {
+                filter: brightness(0.90) contrast(1.03) !important;
+            }
+            html.ul-dark-mode img[data-ul-dm-img="photo"] {
+                filter: brightness(0.95) !important;
             }
         `;
             root.appendChild(style);
@@ -1568,38 +2992,136 @@
     }
 
     function syncDarkObserver() {
-        if (!document.documentElement) return;
+        const docEl = document.documentElement;
+        if (!docEl) return;
         if (settings.darkMode) {
             if (!uiState.darkObserver) {
                 try {
-                    uiState.darkObserver = new MutationObserver(applyDarkMode);
+                    uiState.darkObserver = new MutationObserver((mutations) => {
+                        if (!settings.darkMode) return;
+                        if (!docEl.classList.contains('ul-dark-mode')) {
+                            docEl.classList.add('ul-dark-mode');
+                        }
+                        if (!uiState.darkPendingNodes) uiState.darkPendingNodes = new Set();
+                        let added = false;
+                        for (let i = 0; i < mutations.length; i++) {
+                            const m = mutations[i];
+                            const target = m.target;
+                            if (!target || target.nodeType !== 1) continue;
+                            if (target === docEl && m.attributeName === 'class') continue;
+                            if (dmIsExcluded(target)) continue;
+
+                            if (m.type === 'childList') {
+                                for (let j = 0; j < m.addedNodes.length; j++) {
+                                    const node = m.addedNodes[j];
+                                    if (node && node.nodeType === 1 && !dmIsExcluded(node)) {
+                                        dmCollectSubtree(node, uiState.darkPendingNodes);
+                                        dmHasNewMount = true;
+                                        added = true;
+                                    }
+                                }
+                            } else if (m.type === 'attributes') {
+                                if (target !== docEl && target !== document.body) {
+                                    dmCollectSubtree(target, uiState.darkPendingNodes, 120);
+                                } else {
+                                    uiState.darkPendingNodes.add(target);
+                                }
+                                added = true;
+                            }
+                        }
+                        if (added && !uiState.darkModeRaf && uiState.darkPendingNodes.size > 0) {
+                            uiState.darkModeRaf = requestAnimationFrame(dmFlushPending);
+                        }
+                    });
                 } catch {
                     return;
                 }
             }
             if (!uiState.darkObserverConnected) {
                 try {
-                    uiState.darkObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+                    uiState.darkObserver.observe(docEl, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['class', 'style', 'aria-checked', 'aria-selected', 'aria-expanded', 'disabled', 'data-state'],
+                    });
                     uiState.darkObserverConnected = true;
                 } catch {}
             }
-        } else if (uiState.darkObserver && uiState.darkObserverConnected) {
-            try {
-                uiState.darkObserver.disconnect();
-                uiState.darkObserverConnected = false;
-            } catch {}
+            if (!uiState.darkHeadObserver && document.head) {
+                try {
+                    uiState.darkHeadObserver = new MutationObserver((mutations) => {
+                        if (!settings.darkMode) return;
+                        for (let i = 0; i < mutations.length; i++) {
+                            const list = mutations[i].addedNodes;
+                            for (let j = 0; j < list.length; j++) {
+                                const n = list[j];
+                                if (n && n.nodeType === 1 && (n.tagName === 'STYLE' || n.tagName === 'LINK') &&
+                                    n.id !== DARK_MODE_STYLE_ID && n.id !== DARK_MODE_PSEUDO_ID && n.id !== `${MANUAL_BUTTON_ID}-style`) {
+                                    schedulePseudoSheetSync();
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                    uiState.darkHeadObserver.observe(document.head, { childList: true });
+                } catch {}
+            }
+        } else {
+            if (uiState.darkObserver && uiState.darkObserverConnected) {
+                try {
+                    uiState.darkObserver.disconnect();
+                    uiState.darkObserverConnected = false;
+                } catch {}
+            }
+            if (uiState.darkHeadObserver) {
+                try {
+                    uiState.darkHeadObserver.disconnect();
+                    uiState.darkHeadObserver = null;
+                } catch {}
+            }
         }
+    }
+
+    function teardownDarkMode() {
+        if (uiState.darkModeRaf) {
+            cancelAnimationFrame(uiState.darkModeRaf);
+            uiState.darkModeRaf = null;
+        }
+        if (uiState.darkPseudoTimer) {
+            clearTimeout(uiState.darkPseudoTimer);
+            uiState.darkPseudoTimer = null;
+        }
+        if (uiState.darkPendingNodes) uiState.darkPendingNodes.clear();
+        dmHasNewMount = false;
+        DM_IMG_CACHE.clear();
+        syncDarkObserver();
+        const htmlEl = document.documentElement;
+        if (htmlEl) htmlEl.classList.remove('ul-dark-mode');
+        const baseStyle = document.getElementById(DARK_MODE_STYLE_ID);
+        if (baseStyle) baseStyle.remove();
+        const pseudoStyle = document.getElementById(DARK_MODE_PSEUDO_ID);
+        if (pseudoStyle) pseudoStyle.remove();
+        dmLastPseudoCount = -1;
+        try {
+            const nodes = document.querySelectorAll('[data-ul-dm], .ul-dm-probe');
+            for (let i = 0; i < nodes.length; i++) dmClearElementProps(nodes[i]);
+        } catch {}
     }
 
     function applyDarkMode() {
         try {
             const htmlEl = document.documentElement;
             if (!htmlEl) return;
-            syncDarkObserver();
-            if (settings.darkMode) ensureDarkModeStyles();
-            const has = htmlEl.classList.contains('ul-dark-mode');
-            if (settings.darkMode && !has) htmlEl.classList.add('ul-dark-mode');
-            else if (!settings.darkMode && has) htmlEl.classList.remove('ul-dark-mode');
+            if (settings.darkMode) {
+                ensureDarkModeStyles();
+                if (!htmlEl.classList.contains('ul-dark-mode')) htmlEl.classList.add('ul-dark-mode');
+                syncDarkObserver();
+                schedulePseudoSheetSync();
+                scheduleDarkModeScan(document.documentElement);
+            } else {
+                teardownDarkMode();
+            }
         } catch (e) { WARN('dark mode apply failed', e); }
     }
 
@@ -2352,7 +3874,7 @@
         if (session.sessionType === 'VideoLesson') {
             predictedOp = 'CompleteVideoLesson';
             const dur = session.durationSeconds || sessionState.knownLessonDurations.get(session.sessionId) || 0;
-            const qExtra = settings.predictFinalCallEnabled ? (session.totalExtraQuestionSeconds || 0) : 0;
+            const qExtra = session.totalExtraQuestionSeconds || 0;
             predictedSeconds = round3((settings.addVideoDurationToTimeSpent ? dur : 0) + qExtra + (sessionState.queuedSeconds || 0));
             varsPreview.lessonId = session.sessionId;
             varsPreview.timeSpent = predictedSeconds;
@@ -2597,9 +4119,22 @@
             if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
             const domText = extractVisibleQuizTextFromDom();
             const wc = countWordsInClean(domText);
-            const radios = document.querySelectorAll('input[type="radio"]').length;
-            const checks = document.querySelectorAll('input[type="checkbox"]').length;
-            const textInputs = document.querySelectorAll('input[type="text"], input[type="number"], textarea, math-field').length;
+            let radios = 0;
+            let checks = 0;
+            let textInputs = 0;
+            const controls = document.querySelectorAll(
+                'input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], textarea, math-field'
+            );
+            for (let i = 0; i < controls.length; i++) {
+                const c = controls[i];
+                if (c.tagName === 'INPUT') {
+                    if (c.type === 'radio') radios++;
+                    else if (c.type === 'checkbox') checks++;
+                    else textInputs++;
+                } else {
+                    textInputs++;
+                }
+            }
             let primaryType = 'QuizQuestion';
             if (checks > 1) primaryType = 'MultiMultipleChoiceQuestion';
             else if (radios > 1) primaryType = 'MultipleChoiceQuestion';
@@ -2672,6 +4207,19 @@
         return round3(extra);
     }
 
+    function computeAutoExtraSeconds(questionDesc, origSeconds, opName, qStr) {
+        return settings.dynamicTimeEnabled
+            ? computeDynamicExtraSeconds(questionDesc, origSeconds, opName, qStr)
+            : pickExtraSeconds();
+    }
+
+    const EXAM_PHASE_TRANSITIONS = {
+        answerExamQuestion:            { sessionType: 'ExamQuestionWalkthrough', nextPhase: 'marking' },
+        saveExamQuestionMarks:         { sessionType: 'ExamQuestionWalkthrough', nextPhase: 'marked' },
+        saveExamPracticeAnswers:       { sessionType: 'ExamPracticeSession',     nextPhase: 'answers_saved' },
+        saveExamPracticeQuestionMarks: { sessionType: 'ExamPracticeSession',     nextPhase: null },
+    };
+
     function processAnswerMutationResponse(mutationKey, payload) {
         if (!payload) return;
         const session = sessionState.activeSession;
@@ -2684,42 +4232,15 @@
             videoState.waitingForPostAnswerResume = true;
         }
 
-        if (mutationKey === 'answerExamQuestion') {
-            if (session && session.sessionType === 'ExamQuestionWalkthrough') {
-                session.phase = 'marking';
+        const examPhase = EXAM_PHASE_TRANSITIONS[mutationKey];
+        if (examPhase) {
+            if (session && session.sessionType === examPhase.sessionType) {
+                if (examPhase.nextPhase) session.phase = examPhase.nextPhase;
                 updatePredictedFinalCall(session);
             }
             bumpContextRevision();
             if (!sessionState.editing) updateLabel();
-            return;
-        }
-
-        if (mutationKey === 'saveExamQuestionMarks') {
-            if (session && session.sessionType === 'ExamQuestionWalkthrough') {
-                session.phase = 'marked';
-                updatePredictedFinalCall(session);
-            }
-            bumpContextRevision();
-            if (!sessionState.editing) updateLabel();
-            return;
-        }
-
-        if (mutationKey === 'saveExamPracticeAnswers') {
-            if (session && session.sessionType === 'ExamPracticeSession') {
-                session.phase = 'answers_saved';
-                updatePredictedFinalCall(session);
-            }
-            bumpContextRevision();
-            if (!sessionState.editing) updateLabel();
-            return;
-        }
-
-        if (mutationKey === 'saveExamPracticeQuestionMarks') {
-            if (session && session.sessionType === 'ExamPracticeSession') {
-                updatePredictedFinalCall(session);
-            }
-            bumpContextRevision();
-            if (!sessionState.editing) updateLabel();
+            scheduleEnsureButton();
             return;
         }
 
@@ -2794,6 +4315,7 @@
 
         bumpContextRevision();
         if (!sessionState.editing) updateLabel();
+        scheduleEnsureButton();
     }
 
     function recordLessonDuration(id, dur) {
@@ -2854,18 +4376,24 @@
         }
     }
 
-    function handleProgressQuizGroup(pg) {
-        const rawQs = Array.isArray(pg.progressQuizQuestions) ? pg.progressQuizQuestions : [];
+    function analyzeQuestionBatch(rawQs, origin, sessionId, extraMeta) {
         const qIds = [];
+        if (!Array.isArray(rawQs)) return qIds;
         for (let i = 0; i < rawQs.length; i++) {
-            const desc = analyzeQuestionNode(rawQs[i], {
-                origin: 'progress',
-                sessionId: pg.id,
+            const meta = Object.assign({
+                origin,
+                sessionId,
                 indexInSession: i,
                 questionNumber: i + 1,
-            });
+            }, extraMeta);
+            const desc = analyzeQuestionNode(rawQs[i], meta);
             if (desc) qIds.push(desc.id);
         }
+        return qIds;
+    }
+
+    function handleProgressQuizGroup(pg) {
+        const qIds = analyzeQuestionBatch(pg.progressQuizQuestions, 'progress', pg.id);
         initOrUpdateSession({
             sessionType: 'ProgressQuizGroup',
             sessionId: pg.id,
@@ -2879,17 +4407,7 @@
     }
 
     function handleStrengthenQuiz(sq, sub) {
-        const rawQs = Array.isArray(sq.questions) ? sq.questions : [];
-        const qIds = [];
-        for (let i = 0; i < rawQs.length; i++) {
-            const desc = analyzeQuestionNode(rawQs[i], {
-                origin: 'strengthen',
-                sessionId: sq.id,
-                indexInSession: i,
-                questionNumber: i + 1,
-            });
-            if (desc) qIds.push(desc.id);
-        }
+        const qIds = analyzeQuestionBatch(sq.questions, 'strengthen', sq.id);
         initOrUpdateSession({
             sessionType: 'StrengthenQuiz',
             sessionId: sq.id,
@@ -2907,16 +4425,7 @@
         const modCode = (sp.module && sp.module.uniqueCode) || '';
         const subCode = (sp.subsection && sp.subsection.uniqueCode) || '';
         const spSessionId = `${modCode}:${subCode}` || 'spaced-practice';
-        const qIds = [];
-        for (let i = 0; i < sp.questions.length; i++) {
-            const desc = analyzeQuestionNode(sp.questions[i], {
-                origin: 'spaced',
-                sessionId: spSessionId,
-                indexInSession: i,
-                questionNumber: i + 1,
-            });
-            if (desc) qIds.push(desc.id);
-        }
+        const qIds = analyzeQuestionBatch(sp.questions, 'spaced', spSessionId);
         initOrUpdateSession({
             sessionType: 'SpacedPracticeQuiz',
             sessionId: spSessionId,
@@ -2930,17 +4439,7 @@
     }
 
     function handleDiagnosticQuiz(dq, sub) {
-        const rawQs = Array.isArray(dq.questions) ? dq.questions : [];
-        const qIds = [];
-        for (let i = 0; i < rawQs.length; i++) {
-            const desc = analyzeQuestionNode(rawQs[i], {
-                origin: 'diagnostic',
-                sessionId: dq.id,
-                indexInSession: i,
-                questionNumber: i + 1,
-            });
-            if (desc) qIds.push(desc.id);
-        }
+        const qIds = analyzeQuestionBatch(dq.questions, 'diagnostic', dq.id);
         initOrUpdateSession({
             sessionType: 'DiagnosticQuiz',
             sessionId: dq.id,
@@ -3071,18 +4570,9 @@
         }
         const dur = parseDurationToSeconds(ep.duration) || 0;
         const extraTimePct = (ep.module && ep.module.currentUserEnrolment && ep.module.currentUserEnrolment.additionalExamTimePercentage) || 0;
-        const rawQs = Array.isArray(ep.questions) ? ep.questions : [];
-        const qIds = [];
-        for (let i = 0; i < rawQs.length; i++) {
-            const desc = analyzeQuestionNode(rawQs[i], {
-                origin: 'exam_paper',
-                sessionId: ep.id,
-                indexInSession: i,
-                questionNumber: i + 1,
-                additionalExamTimePercentage: extraTimePct,
-            });
-            if (desc) qIds.push(desc.id);
-        }
+        const qIds = analyzeQuestionBatch(ep.questions, 'exam_paper', ep.id, {
+            additionalExamTimePercentage: extraTimePct,
+        });
         const curSession = sessionState.activeSession;
         const existingSessionId = (curSession && curSession.sessionType === 'ExamPracticeSession' && curSession.sessionId)
             ? curSession.sessionId
@@ -3324,10 +4814,7 @@
 
     function computeManualExtra(questionDesc, origSeconds, opName, qStr) {
         if (settings.manualTimeStacksWithAuto && settings.timeBoostEnabled) {
-            const autoExtra = settings.dynamicTimeEnabled
-                ? computeDynamicExtraSeconds(questionDesc, origSeconds, opName, qStr)
-                : pickExtraSeconds();
-            return sessionState.queuedSeconds + autoExtra;
+            return sessionState.queuedSeconds + computeAutoExtraSeconds(questionDesc, origSeconds, opName, qStr);
         }
         return sessionState.queuedSeconds;
     }
@@ -3405,15 +4892,9 @@
 
         let targetVal = origVal;
         if (sessionSubmitted > 0) {
-            targetVal = origVal + (sessionExtra || 0);
-            if (settings.predictFinalCallEnabled !== false) {
-                targetVal = Math.max(targetVal, sessionSubmitted);
-            }
+            targetVal = Math.max(origVal + (sessionExtra || 0), sessionSubmitted);
         } else if (settings.timeBoostEnabled) {
-            const extra = settings.dynamicTimeEnabled
-                ? computeDynamicExtraSeconds(qDesc, origVal, opLabel, '')
-                : pickExtraSeconds();
-            targetVal = origVal + extra;
+            targetVal = origVal + computeAutoExtraSeconds(qDesc, origVal, opLabel, '');
         }
 
         let manualUsed = false;
@@ -3543,13 +5024,13 @@
         } else if (isArticle && settings.timeBoostEnabled) {
             extraTime += (knownDur > 0)
                 ? knownDur
-                : (settings.dynamicTimeEnabled ? computeDynamicExtraSeconds(null, origTimeSpent, displayOp, qStr) : pickExtraSeconds());
+                : computeAutoExtraSeconds(null, origTimeSpent, displayOp, qStr);
         }
 
         const matchVidSession = (isVideo && curSession && curSession.sessionType === 'VideoLesson' && (!lessonId || curSession.sessionId === lessonId))
             ? curSession
             : null;
-        if (isVideo && settings.predictFinalCallEnabled !== false) {
+        if (isVideo) {
             const qExtra = matchVidSession ? (matchVidSession.totalExtraQuestionSeconds || 0) : sessionState.accumulatedExtraSeconds;
             if (qExtra > 0) {
                 extraTime += qExtra;
@@ -3562,7 +5043,7 @@
         }
 
         let newTimeSpent = round3(origTimeSpent + extraTime);
-        if (matchVidSession && settings.predictFinalCallEnabled !== false && matchVidSession.totalSubmittedQuestionSeconds > 0) {
+        if (matchVidSession && matchVidSession.totalSubmittedQuestionSeconds > 0) {
             const floorTotal = round3(matchVidSession.totalSubmittedQuestionSeconds + (settings.addVideoDurationToTimeSpent ? knownDur : 0));
             if (newTimeSpent < floorTotal) {
                 newTimeSpent = floorTotal;
@@ -3591,7 +5072,7 @@
         return { changed, manualResetNeeded };
     }
 
-    function patchQuizGroupOp(vars, timeField, opName, qStr, source, boostActive, predictActive) {
+    function patchQuizGroupOp(vars, timeField, opName, qStr, source) {
         let changed = false;
         let manualResetNeeded = false;
         const curSession = sessionState.activeSession;
@@ -3604,7 +5085,7 @@
             return { changed, manualResetNeeded };
         }
 
-        if (timeField && (boostActive || predictActive)) {
+        if (timeField) {
             const rawVal = vars[timeField];
             const total = parseDurationToSeconds(rawVal);
             if (total !== null) {
@@ -3612,11 +5093,9 @@
                 let bonus = useSessionBonus ? curSession.totalExtraQuestionSeconds : sessionState.accumulatedExtraSeconds;
                 let isManual = false;
 
-                if (bonus === 0 && settings.timeBoostEnabled && settings.predictFinalCallEnabled !== false) {
+                if (bonus === 0 && settings.timeBoostEnabled) {
                     const activeQ = identifyCurrentQuestion();
-                    bonus = settings.dynamicTimeEnabled
-                        ? computeDynamicExtraSeconds(activeQ, total, opName, qStr)
-                        : pickExtraSeconds();
+                    bonus = computeAutoExtraSeconds(activeQ, total, opName, qStr);
                 }
 
                 if (sessionState.queuedSeconds !== null) {
@@ -3627,7 +5106,7 @@
 
                 if (bonus > 0) {
                     let finalTotal = round3(total + bonus);
-                    if (settings.predictFinalCallEnabled !== false && curSession && curSession.totalSubmittedQuestionSeconds > 0) {
+                    if (curSession && curSession.totalSubmittedQuestionSeconds > 0) {
                         const minTotal = round3(curSession.totalSubmittedQuestionSeconds + Math.min(bonus, 12));
                         if (finalTotal < minTotal) finalTotal = minTotal;
                     }
@@ -3679,9 +5158,7 @@
             // Always reset manual override after consumption, including explicit +0s
             manualResetNeeded = true;
         } else if (settings.timeBoostEnabled) {
-            extra = settings.dynamicTimeEnabled
-                ? computeDynamicExtraSeconds(identifiedQ, total, opName, qStr)
-                : pickExtraSeconds();
+            extra = computeAutoExtraSeconds(identifiedQ, total, opName, qStr);
         } else {
             return { changed, manualResetNeeded };
         }
@@ -3750,9 +5227,6 @@
         if (typeof body !== 'string' || body.length > MAX_SCAN) return { body, changed: false };
 
         const boostActive = settings.timeBoostEnabled || sessionState.queuedSeconds !== null || sessionState.accumulatedExtraSeconds > 0;
-        const videoActive = settings.fullVideoWatchedEnabled || settings.addVideoDurationToTimeSpent;
-        const predictActive = settings.predictFinalCallEnabled !== false;
-        if (!boostActive && !videoActive && !predictActive) return { body, changed: false };
 
         const resolvedDispatch = dispatch !== undefined
             ? dispatch
@@ -3802,7 +5276,7 @@
             const timeField = resolveTimeField(vars);
 
             if (isQuizGroupOp(opName, qStr)) {
-                const res = patchQuizGroupOp(vars, timeField, opName, qStr, source, boostActive, predictActive);
+                const res = patchQuizGroupOp(vars, timeField, opName, qStr, source);
                 if (res.changed) changed = true;
                 if (res.manualResetNeeded) manualResetNeeded = true;
                 return;
@@ -3843,14 +5317,19 @@
         }, 1500);
     }
 
+    function isValidVideoCandidate(v) {
+        return !!(v && v.isConnected && (v.offsetWidth > 0 || v.offsetHeight > 0 || (isFinite(v.duration) && v.duration > 0)));
+    }
+
     function findActiveVideoElement() {
         try {
+            if (isValidVideoCandidate(videoState.lastActiveVideoElement)) {
+                return videoState.lastActiveVideoElement;
+            }
+
             const videos = document.querySelectorAll('video');
             for (let i = 0; i < videos.length; i++) {
-                const v = videos[i];
-                if (v && v.isConnected && (v.offsetWidth > 0 || v.offsetHeight > 0 || (isFinite(v.duration) && v.duration > 0))) {
-                    return v;
-                }
+                if (isValidVideoCandidate(videos[i])) return videos[i];
             }
             if (videos.length > 0 && videos[0].isConnected) return videos[0];
 
@@ -3896,8 +5375,10 @@
     const QUIZ_ACTION_LABELS = new Set([
         'submit',
         'submit answer',
+        'submit answers',
         'check',
         'check answer',
+        'check answers',
         'continue',
         'continue video',
         'resume',
@@ -3912,29 +5393,50 @@
         'submit answer',
         'submit answers',
         'submit response',
+        'submit responses',
+        'submit marks',
+        'submit paper',
         'check',
         'check answer',
         'check answers',
-        'save',
         'save answer',
         'save answers',
         'save marks',
-        'submit marks',
-        'mark',
-        'confirm',
+        'save & continue',
+        'save and continue',
+        'mark answer',
+        'mark answers',
+        'mark question',
         'confirm answer',
-        'done',
+        'confirm marks',
     ]);
 
-    const QUESTION_SUBMIT_RE  = /^(submit|check|save|confirm|mark)(\s+(answer|answers|marks|response|part))?$/i;
-    const NON_SUBMIT_LABEL_RE = /search|find|filter|menu|login|sign|logout|cancel|close/i;
+    const QUESTION_SUBMIT_RE  = /^(?:(?:submit|check|save|confirm|mark)\s+(?:answer|answers|marks|response|responses|part|paper|question)|submit|check)$/i;
+    const EXCLUDED_BTN_ANCESTOR_SEL = 'nav, header, [role="navigation"], [role="banner"], [role="menu"], [role="menubar"], [data-testid="account-dropdown"], [data-testid="notification-dropdown-menu"], [data-testid="challenges-dropdown-menu"], [data-testid="school-dashboard-header"], [data-testid="steps-container"], #__ul-heroui-host, #intercom-container, .intercom-lightweight-app, [id*="intercom"], [class*="intercom"]';
+    const NON_QUESTION_MODAL_RE = /\b(?:exit\s+full\s*screen|return\s+to\s+full\s*screen|full\s*screen\s+mode|improper\s+use|report\s+(?:a\s+)?(?:problem|bug|issue)|send\s+feedback|give\s+feedback|welcome\s+to\s+up\s+learn|cookie|billing|subscription|reset\s+password|verify\s+email|log\s*in|sign\s*up)\b/i;
+    const QUESTION_INPUT_SEL = 'input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], textarea, select, math-field, [contenteditable="true"], canvas, [role="radio"], [role="checkbox"], [role="radiogroup"], [role="listbox"], [role="combobox"], [role="textbox"], [aria-pressed], [aria-checked]';
+    const QUESTION_CONTENT_SEL = '.quiz-content, [data-testid*="question"], [data-testid*="quiz"], .question, .katex, .MathJax, .ML__mathlive, .ck-content';
 
     function isSubmitLabel(txt) {
         return Boolean(txt) && (QUESTION_SUBMIT_LABELS.has(txt) || QUESTION_SUBMIT_RE.test(txt));
     }
 
+    function isExcludedButtonContext(el) {
+        if (!el || el.id === MANUAL_BUTTON_ID) return true;
+        if (typeof el.closest !== 'function') return false;
+        if (el.closest(EXCLUDED_BTN_ANCESTOR_SEL)) return true;
+        const dialog = el.closest('[role="dialog"], [data-testid="modal-backdrop"]');
+        if (dialog) {
+            const modalTxt = (dialog.textContent || '').slice(0, 600);
+            if (NON_QUESTION_MODAL_RE.test(modalTxt)) return true;
+        }
+        return false;
+    }
+
     function isQuestionActiveOnPage() {
         try {
+            if (!classifyQuestionRoute()) return false;
+
             if (uiState.lastResolvedSubmitBtn && uiState.lastResolvedSubmitBtn.isConnected && isCandidateSubmitButton(uiState.lastResolvedSubmitBtn)) {
                 return true;
             }
@@ -3942,23 +5444,28 @@
             if (typeof document.querySelectorAll === 'function') {
                 const modals = document.querySelectorAll('[role="dialog"], .quiz-content, [data-testid*="question"]');
                 for (let i = 0; i < modals.length; i++) {
-                    if (isElementVisible(modals[i])) return true;
+                    const m = modals[i];
+                    if (!isExcludedButtonContext(m) && isElementVisible(m)) return true;
                 }
 
                 const inputs = document.querySelectorAll('input[type="radio"], input[type="checkbox"]');
                 for (let i = 0; i < inputs.length; i++) {
-                    if (isElementVisible(inputs[i])) return true;
+                    const inp = inputs[i];
+                    if (!isExcludedButtonContext(inp) && isElementVisible(inp)) return true;
                 }
 
                 const buttons = document.querySelectorAll('button, [role="button"], input[type="submit"]');
                 for (let i = 0; i < buttons.length; i++) {
                     const btn = buttons[i];
-                    if (btn.id === MANUAL_BUTTON_ID) continue;
+                    if (btn.id === MANUAL_BUTTON_ID || btn.tagName === 'A' || isExcludedButtonContext(btn)) continue;
                     const txt = getCleanElementText(btn);
                     if (!txt) continue;
                     const submitMatch = isSubmitLabel(txt);
-                    if ((submitMatch || QUIZ_ACTION_LABELS.has(txt)) && isElementVisible(btn)) {
-                        if (submitMatch) uiState.lastResolvedSubmitBtn = btn;
+                    if (submitMatch && isCandidateSubmitButton(btn)) {
+                        uiState.lastResolvedSubmitBtn = btn;
+                        return true;
+                    }
+                    if (QUIZ_ACTION_LABELS.has(txt) && typeof btn.closest === 'function' && btn.closest('[role="dialog"], .quiz-content, [data-testid*="question"], [data-testid*="quiz"], .question') && isElementVisible(btn)) {
                         return true;
                     }
                 }
@@ -4101,7 +5608,7 @@
     }
 
     // ============================================================
-    // 13. MANUAL "ADD TIME" BUTTON (SINGLE-PASS FINDER & INLINE UI)
+    // 13. MANUAL "ADD TIME" BUTTON (OUT-OF-FLOW FLOATING UI & GATING)
     // ============================================================
     const MANUAL_BUTTON_CSS = `
 #${MANUAL_BUTTON_ID} {
@@ -4109,7 +5616,10 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    margin: 0 0 0 10px !important;
+    position: fixed;
+    top: 0;
+    left: 0;
+    margin: 0 !important;
     padding: 0 16px;
     height: 40px;
     border-radius: 20px;
@@ -4125,11 +5635,11 @@
     line-height: 1;
     cursor: pointer;
     white-space: nowrap;
-    vertical-align: middle;
     user-select: none;
     outline: none;
-    position: relative;
     overflow: hidden;
+    z-index: 2147483640;
+    contain: layout style;
     transition: background-color 200ms ease, transform 150ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 200ms ease;
     box-sizing: border-box;
     min-width: 110px;
@@ -4233,30 +5743,88 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
     }
 
     function matchesSubmitCandidateFast(btn) {
-        if (!btn || btn.id === MANUAL_BUTTON_ID) return false;
+        if (!btn || btn.id === MANUAL_BUTTON_ID || btn.tagName === 'A') return false;
         const txt = getCleanElementText(btn);
-        if (isSubmitLabel(txt)) return true;
+        return isSubmitLabel(txt);
+    }
+
+    function hasVisibleDescendantMatch(container, selector, excludeBtn) {
+        if (!container || typeof container.querySelectorAll !== 'function') return false;
+        const matches = container.querySelectorAll(selector);
+        for (let i = 0; i < matches.length; i++) {
+            const item = matches[i];
+            if (item === excludeBtn) continue;
+            if (typeof excludeBtn.contains === 'function' && excludeBtn.contains(item)) continue;
+            if (isElementVisible(item)) return true;
+        }
+        return false;
+    }
+
+    function hasQuestionContext(btn, routeKind) {
+        if (!routeKind) return false;
+        const activeSession = sessionState.activeSession;
         if (
-            typeof btn.getAttribute === 'function' &&
-            btn.getAttribute('type') === 'submit' &&
-            txt.length > 0 &&
-            txt.length < 30 &&
-            !NON_SUBMIT_LABEL_RE.test(txt)
+            routeKind === 'activity' &&
+            activeSession &&
+            (activeSession.sessionType === 'ArticleLesson' || activeSession.sessionType === 'SubsectionSummary')
         ) {
-            return true;
+            return false;
+        }
+
+        let anc = btn.parentElement;
+        for (let depth = 0; anc && depth < 6; depth++) {
+            if (anc === document.body || anc === document.documentElement || anc.id === 'root' || anc.tagName === 'MAIN') {
+                break;
+            }
+            if (
+                hasVisibleDescendantMatch(anc, QUESTION_INPUT_SEL, btn) ||
+                hasVisibleDescendantMatch(anc, QUESTION_CONTENT_SEL, btn)
+            ) {
+                return true;
+            }
+            if (typeof anc.getAttribute === 'function' && anc.getAttribute('role') === 'dialog') {
+                break;
+            }
+            anc = anc.parentElement;
+        }
+
+        if (routeKind === 'dedicated_quiz') {
+            return !activeSession || !activeSession.completed;
+        }
+
+        if (activeSession && !activeSession.completed) {
+            const sType = activeSession.sessionType;
+            if (sType === 'ProgressQuizGroup' || sType === 'ExamQuestionWalkthrough') {
+                return true;
+            }
+            if (sType === 'VideoLesson') {
+                const inQuizContainer = typeof btn.closest === 'function' &&
+                    btn.closest('[role="dialog"], .quiz-content, [data-testid*="question"], [data-testid*="quiz"]');
+                if (!inQuizContainer) return false;
+                const vid = findActiveVideoElement();
+                return !vid || vid.paused || activeSession.preVideoQuestionIds.length > 0 || activeSession.inVideoQuestions.length > 0;
+            }
         }
         return false;
     }
 
     function isCandidateSubmitButton(btn) {
         if (!btn || !btn.isConnected || !matchesSubmitCandidateFast(btn)) return false;
-        // Layout visibility check runs ONLY after fast tag/text checks confirm candidate status
-        return isElementVisible(btn);
+        const routeKind = classifyQuestionRoute();
+        if (!routeKind) return false;
+        if (isExcludedButtonContext(btn)) return false;
+        if (!isElementVisible(btn)) return false;
+        return hasQuestionContext(btn, routeKind);
     }
 
-    // Consolidated single-pass submit button finder with zero Set allocations
-    // and zero layout reads on non-matching buttons.
+    // Consolidated single-pass submit button finder with strict route & context gating.
     function findSubmitButton() {
+        const routeKind = classifyQuestionRoute();
+        if (!routeKind) {
+            uiState.lastResolvedSubmitBtn = null;
+            return null;
+        }
+
         if (uiState.lastResolvedSubmitBtn && uiState.lastResolvedSubmitBtn.isConnected && isCandidateSubmitButton(uiState.lastResolvedSubmitBtn)) {
             return uiState.lastResolvedSubmitBtn;
         }
@@ -4267,9 +5835,11 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         for (let i = 0; i < allButtons.length; i++) {
             const b = allButtons[i];
             if (!matchesSubmitCandidateFast(b)) continue;
+            if (isExcludedButtonContext(b)) continue;
             if (!isElementVisible(b)) continue;
+            if (!hasQuestionContext(b, routeKind)) continue;
 
-            if (typeof b.closest === 'function' && b.closest('[role="dialog"], .quiz-content, [data-testid*="question"], [data-testid*="quiz"], .question')) {
+            if (typeof b.closest === 'function' && b.closest('[role="dialog"], .quiz-content, [data-testid*="question"], [data-testid*="quiz"], .question, form')) {
                 uiState.lastResolvedSubmitBtn = b;
                 return b;
             }
@@ -4303,6 +5873,13 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         return parts.length > 0 ? ` [${parts.join(' · ')}]` : '';
     }
 
+    function getManualButtonBaseTitle() {
+        const qSec = sessionState.queuedSeconds;
+        return (qSec !== null)
+            ? 'Extra: +' + toIso(qSec) + ' (added on top of UpLearn\'s own timeSpent). Click to edit.'
+            : 'Set extra time added on top of UpLearn\'s own timeSpent';
+    }
+
     function updateLabel(btn, pulse) {
         if (sessionState.editing) return;
         btn = btn || document.getElementById(MANUAL_BUTTON_ID);
@@ -4319,9 +5896,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
             btn.classList.toggle('us-active', nextActive);
         }
 
-        const baseTitle = (qSec !== null)
-            ? 'Extra: +' + toIso(qSec) + ' (added on top of UpLearn\'s own timeSpent). Click to edit.'
-            : 'Set extra time added on top of UpLearn\'s own timeSpent';
+        const baseTitle = getManualButtonBaseTitle();
         if (btn.title !== baseTitle) {
             btn.title = baseTitle;
         }
@@ -4471,11 +6046,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         let btnRect = null;
         const refreshRect = () => { btnRect = btn.getBoundingClientRect(); };
         const updateTitleWithContext = () => {
-            const qSec = sessionState.queuedSeconds;
-            const baseTitle = (qSec !== null)
-                ? 'Extra: +' + toIso(qSec) + ' (added on top of UpLearn\'s own timeSpent). Click to edit.'
-                : 'Set extra time added on top of UpLearn\'s own timeSpent';
-            btn.title = baseTitle + buildButtonContextSuffix();
+            btn.title = getManualButtonBaseTitle() + buildButtonContextSuffix();
         };
         btn.addEventListener('pointerenter', () => { refreshRect(); updateTitleWithContext(); });
         btn.addEventListener('focus', updateTitleWithContext);
@@ -4490,7 +6061,239 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         return btn;
     }
 
+    const clampNum = (v, lo, hi) => (v < lo ? lo : (v > hi ? hi : v));
+
+    function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh, margin = 4) {
+        return !(
+            ax + aw + margin <= bx ||
+            bx + bw + margin <= ax ||
+            ay + ah + margin <= by ||
+            by + bh + margin <= ay
+        );
+    }
+
+    function setButtonGeometry(mine, left, top, visible) {
+        const nextVis = visible ? 'visible' : 'hidden';
+        if (uiState.manualBtnLastVis !== nextVis) {
+            uiState.manualBtnLastVis = nextVis;
+            mine.style.visibility = nextVis;
+            mine.style.pointerEvents = visible ? 'auto' : 'none';
+        }
+        if (visible) {
+            const rx = Math.round(left);
+            const ry = Math.round(top);
+            if (uiState.manualBtnLastLeft !== rx) {
+                uiState.manualBtnLastLeft = rx;
+                mine.style.left = rx + 'px';
+            }
+            if (uiState.manualBtnLastTop !== ry) {
+                uiState.manualBtnLastTop = ry;
+                mine.style.top = ry + 'px';
+            }
+        }
+    }
+
+    function isClippedByScrollableAncestor(el, rect) {
+        let p = el.parentElement;
+        while (p && p !== document.body && p !== document.documentElement) {
+            if ((p.scrollHeight > p.clientHeight + 1 || p.scrollWidth > p.clientWidth + 1) && typeof getComputedStyle === 'function') {
+                const cs = getComputedStyle(p);
+                const ov = (cs.overflowY || '') + ' ' + (cs.overflowX || '');
+                if (/auto|scroll|hidden|clip/.test(ov)) {
+                    const pr = p.getBoundingClientRect();
+                    if (rect.bottom <= pr.top || rect.top >= pr.bottom || rect.right <= pr.left || rect.left >= pr.right) {
+                        return true;
+                    }
+                }
+            }
+            p = p.parentElement;
+        }
+        return false;
+    }
+
+    function collectAdjacentObstacleRects(submit, mine) {
+        const rects = [];
+        const p1 = submit.parentElement;
+        if (!p1 || typeof p1.querySelectorAll !== 'function') return rects;
+        const scope = (p1.childElementCount <= 2 && p1.parentElement && p1.parentElement !== document.body)
+            ? p1.parentElement
+            : p1;
+        const peers = scope.querySelectorAll('button, a, [role="button"], input[type="submit"]');
+        for (let i = 0; i < peers.length; i++) {
+            const peer = peers[i];
+            if (peer === submit || peer === mine) continue;
+            if (typeof peer.contains === 'function' && (peer.contains(submit) || submit.contains(peer))) continue;
+            const r = peer.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) rects.push(r);
+        }
+        return rects;
+    }
+
+    function syncButtonPosition() {
+        const mine = document.getElementById(MANUAL_BUTTON_ID);
+        if (!mine || !mine.isConnected) return;
+
+        const submit = uiState.lastResolvedSubmitBtn;
+        if (!submit || !submit.isConnected || !isCandidateSubmitButton(submit)) {
+            if (!sessionState.editing) {
+                uiState.lastResolvedSubmitBtn = null;
+                removeButton();
+            }
+            return;
+        }
+
+        const sr = submit.getBoundingClientRect();
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+
+        if (
+            sr.width < 1 || sr.height < 1 ||
+            sr.bottom <= 0 || sr.top >= vh ||
+            sr.right <= 0 || sr.left >= vw ||
+            isClippedByScrollableAncestor(submit, sr)
+        ) {
+            setButtonGeometry(mine, 0, 0, false);
+            return;
+        }
+
+        const bw = mine.offsetWidth || 116;
+        const bh = mine.offsetHeight || 40;
+        const gap = 10;
+        const pad = 8;
+        const maxX = Math.max(pad, vw - pad - bw);
+        const maxY = Math.max(pad, vh - pad - bh);
+        const obstacles = collectAdjacentObstacleRects(submit, mine);
+
+        const candidates = [
+            { x: sr.right + gap, y: sr.top + (sr.height - bh) / 2 },
+            { x: sr.left - gap - bw, y: sr.top + (sr.height - bh) / 2 },
+            { x: clampNum(sr.left + (sr.width - bw) / 2, pad, maxX), y: sr.bottom + 8 },
+            { x: clampNum(sr.left + (sr.width - bw) / 2, pad, maxX), y: sr.top - 8 - bh },
+        ];
+
+        const isClear = (cx, cy) => {
+            if (rectsOverlap(cx, cy, bw, bh, sr.left, sr.top, sr.width, sr.height, 4)) return false;
+            for (let i = 0; i < obstacles.length; i++) {
+                const o = obstacles[i];
+                if (rectsOverlap(cx, cy, bw, bh, o.left, o.top, o.width, o.height, 4)) return false;
+            }
+            return true;
+        };
+
+        let chosen = null;
+        for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (c.x >= pad && c.x + bw <= vw - pad && c.y >= pad && c.y + bh <= vh - pad && isClear(c.x, c.y)) {
+                chosen = c;
+                break;
+            }
+        }
+
+        if (!chosen) {
+            for (let i = 0; i < candidates.length; i++) {
+                const cx = clampNum(candidates[i].x, pad, maxX);
+                const cy = clampNum(candidates[i].y, pad, maxY);
+                if (!rectsOverlap(cx, cy, bw, bh, sr.left, sr.top, sr.width, sr.height, 2)) {
+                    chosen = { x: cx, y: cy };
+                    break;
+                }
+            }
+        }
+
+        if (!chosen) {
+            chosen = { x: clampNum(sr.right + gap, pad, maxX), y: clampNum(sr.top + (sr.height - bh) / 2, pad, maxY) };
+        }
+        setButtonGeometry(mine, chosen.x, chosen.y, true);
+    }
+
+    function scheduleButtonPositionSync() {
+        if (uiState.manualBtnPosRaf !== null) return;
+        const sched = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : ((fn) => setTimeout(fn, 16));
+        uiState.manualBtnPosRaf = sched(() => {
+            uiState.manualBtnPosRaf = null;
+            syncButtonPosition();
+        });
+    }
+
+    function detachButtonTrackers() {
+        if (uiState.manualBtnPosRaf !== null) {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(uiState.manualBtnPosRaf);
+            else clearTimeout(uiState.manualBtnPosRaf);
+            uiState.manualBtnPosRaf = null;
+        }
+        if (uiState.manualBtnTrackingBound) {
+            uiState.manualBtnTrackingBound = false;
+            safeWinRem('scroll', scheduleButtonPositionSync, true);
+            safeWinRem('resize', scheduleButtonPositionSync, false);
+        }
+        if (uiState.manualBtnResizeObserver) {
+            try { uiState.manualBtnResizeObserver.disconnect(); } catch {}
+            uiState.manualBtnResizeObserver = null;
+        }
+        if (uiState.manualBtnSubmitObserver) {
+            try { uiState.manualBtnSubmitObserver.disconnect(); } catch {}
+            uiState.manualBtnSubmitObserver = null;
+        }
+        uiState.manualBtnLastLeft = NaN;
+        uiState.manualBtnLastTop = NaN;
+        uiState.manualBtnLastVis = null;
+    }
+
+    let trackedSubmitTarget = null;
+    function attachButtonTrackers(submit, mine) {
+        if (!uiState.manualBtnTrackingBound) {
+            uiState.manualBtnTrackingBound = true;
+            safeWinAdd('scroll', scheduleButtonPositionSync, { capture: true, passive: true });
+            safeWinAdd('resize', scheduleButtonPositionSync, { passive: true });
+        }
+
+        if (trackedSubmitTarget === submit && uiState.manualBtnSubmitObserver) return;
+        trackedSubmitTarget = submit;
+
+        if (uiState.manualBtnResizeObserver) {
+            try { uiState.manualBtnResizeObserver.disconnect(); } catch {}
+            uiState.manualBtnResizeObserver = null;
+        }
+        if (typeof ResizeObserver === 'function') {
+            try {
+                const ro = new ResizeObserver(scheduleButtonPositionSync);
+                ro.observe(submit);
+                ro.observe(mine);
+                uiState.manualBtnResizeObserver = ro;
+            } catch {}
+        }
+
+        if (uiState.manualBtnSubmitObserver) {
+            try { uiState.manualBtnSubmitObserver.disconnect(); } catch {}
+            uiState.manualBtnSubmitObserver = null;
+        }
+        if (typeof MutationObserver === 'function') {
+            try {
+                const mo = new MutationObserver(() => {
+                    if (!submit.isConnected || !isCandidateSubmitButton(submit)) {
+                        if (!sessionState.editing) {
+                            uiState.lastResolvedSubmitBtn = null;
+                            removeButton();
+                        }
+                        return;
+                    }
+                    scheduleButtonPositionSync();
+                });
+                mo.observe(submit, {
+                    characterData: true,
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['disabled', 'aria-disabled', 'style', 'class', 'hidden'],
+                });
+                uiState.manualBtnSubmitObserver = mo;
+            } catch {}
+        }
+    }
+
     function removeButton() {
+        trackedSubmitTarget = null;
+        detachButtonTrackers();
         const mine = document.getElementById(MANUAL_BUTTON_ID);
         if (mine && mine.isConnected) mine.remove();
         sessionState.editing = false;
@@ -4508,8 +6311,13 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
     }
 
     function ensureButton() {
-        if (!settings.manualTimeButtonEnabled) {
-            clearManualButtonState();
+        if (!settings.manualTimeButtonEnabled || !classifyQuestionRoute()) {
+            if (!settings.manualTimeButtonEnabled) {
+                clearManualButtonState();
+            } else {
+                uiState.lastResolvedSubmitBtn = null;
+                if (!sessionState.editing) removeButton();
+            }
             return;
         }
 
@@ -4524,18 +6332,23 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         injectButtonStyles();
 
         let mine = document.getElementById(MANUAL_BUTTON_ID);
-        if (mine && mine.isConnected && submit.nextElementSibling === mine) {
-            updateLabel(mine);
+        if (sessionState.editing && mine && mine.isConnected) {
+            attachButtonTrackers(submit, mine);
+            syncButtonPosition();
             return;
         }
 
-        if (sessionState.editing) return;
         if (!mine) mine = createButton();
 
-        if (submit.parentNode) {
-            submit.parentNode.insertBefore(mine, submit.nextSibling);
+        const fsEl = document.fullscreenElement;
+        const mountTarget = (fsEl && fsEl !== document.documentElement) ? fsEl : (document.body || document.documentElement);
+        if (mountTarget && mine.parentNode !== mountTarget) {
+            mountTarget.appendChild(mine);
         }
+
         updateLabel(mine);
+        attachButtonTrackers(submit, mine);
+        syncButtonPosition();
     }
 
     function scheduleReset() {
@@ -4547,6 +6360,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
             if (sessionState.activeSession) updatePredictedFinalCall(sessionState.activeSession);
             bumpContextRevision();
             updateLabel();
+            scheduleEnsureButton();
         }, 0);
     }
 
@@ -5344,6 +7158,86 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         { name: 'Apple Orange', hex: '#ff9500' },
         { name: 'Apple Red',    hex: '#ff3b30' },
     ];
+
+    const PICKER_COLOR_SWATCHES = [
+        { name: 'Blue',   hex: '#007aff' },
+        { name: 'Indigo', hex: '#5856d6' },
+        { name: 'Purple', hex: '#af52de' },
+        { name: 'Pink',   hex: '#ff2d55' },
+        { name: 'Red',    hex: '#ff3b30' },
+        { name: 'Orange', hex: '#ff9500' },
+        { name: 'Amber',  hex: '#ffcc00' },
+        { name: 'Green',  hex: '#34c759' },
+        { name: 'Mint',   hex: '#00c7be' },
+        { name: 'Teal',   hex: '#30b0c7' },
+        { name: 'Cyan',   hex: '#32ade6' },
+        { name: 'Slate',  hex: '#6e7b91' },
+    ];
+
+    function hexToRgb(hex) {
+        const norm = normalizeHexColor(hex) || '#007aff';
+        return {
+            r: parseInt(norm.slice(1, 3), 16),
+            g: parseInt(norm.slice(3, 5), 16),
+            b: parseInt(norm.slice(5, 7), 16),
+        };
+    }
+
+    function rgbToHex(r, g, b) {
+        const toHex = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+        return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+    }
+
+    function rgbToHsv(r, g, b) {
+        r /= 255; g /= 255; b /= 255;
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const d = max - min;
+        let h = 0;
+        if (d > 0) {
+            if (max === r) h = ((g - b) / d) + (g < b ? 6 : 0);
+            else if (max === g) h = ((b - r) / d) + 2;
+            else h = ((r - g) / d) + 4;
+            h *= 60;
+        }
+        const s = max === 0 ? 0 : d / max;
+        return { h: Math.round(h) % 360, s, v: max };
+    }
+
+    function hsvToRgb(h, s, v) {
+        const hh = (((h % 360) + 360) % 360) / 60;
+        const c = v * s;
+        const x = c * (1 - Math.abs((hh % 2) - 1));
+        const m = v - c;
+        let r1 = 0, g1 = 0, b1 = 0;
+        if (hh < 1) { r1 = c; g1 = x; }
+        else if (hh < 2) { r1 = x; g1 = c; }
+        else if (hh < 3) { g1 = c; b1 = x; }
+        else if (hh < 4) { g1 = x; b1 = c; }
+        else if (hh < 5) { r1 = x; b1 = c; }
+        else { r1 = c; b1 = x; }
+        return {
+            r: Math.round((r1 + m) * 255),
+            g: Math.round((g1 + m) * 255),
+            b: Math.round((b1 + m) * 255),
+        };
+    }
+
+    function hexToHsv(hex) {
+        const { r, g, b } = hexToRgb(hex);
+        return rgbToHsv(r, g, b);
+    }
+
+    function hsvToHex(h, s, v) {
+        const { r, g, b } = hsvToRgb(h, s, v);
+        return rgbToHex(r, g, b);
+    }
+
+    function getContrastInk(hex) {
+        const { r, g, b } = hexToRgb(hex);
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        return lum > 0.68 ? '#14161b' : '#ffffff';
+    }
 
     const PRESET_OPTIONS = [
         { id: 'off', label: 'Off', desc: 'Allows all telemetry traffic without blocking' },
@@ -6405,9 +8299,28 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
     gap: 12px;
     min-width: 0;
 }
+.tabs__panel[data-tab="telemetry"] .grid-2col {
+    align-items: stretch;
+}
+.tabs__panel[data-tab="telemetry"] .col-stack {
+    height: 100%;
+}
+.tabs__panel[data-tab="telemetry"] .card {
+    flex: 1 1 auto;
+    height: 100%;
+}
+.tabs__panel[data-tab="telemetry"] .card__content {
+    flex: 1 1 auto;
+}
 @media (max-width: 840px) {
     .grid-2col {
         grid-template-columns: 1fr;
+    }
+    .tabs__panel[data-tab="telemetry"] .grid-2col {
+        align-items: start;
+    }
+    .services-grid:not([data-filtered="true"]) {
+        grid-auto-rows: auto;
     }
 }
 
@@ -6441,6 +8354,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
     z-index: 9200;
 }
 .lg-menu-select[data-menu-open="true"],
+.lg-color-picker[data-menu-open="true"],
 .lg-menu[data-phase="open"],
 .lg-menu[data-open="true"] {
     z-index: 9500;
@@ -6628,31 +8542,405 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
     font-variant-numeric: tabular-nums;
 }
 
-.color-swatches {
+/* Glisse Accent Row & Liquid Glass Color Picker */
+.field-row--accent {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 11px;
+}
+.field-row--accent > div:first-child:not([class*="btn"]):not([class*="button"]) {
+    flex: 0 0 auto;
+    padding-right: 0;
+}
+.field-row--accent > :last-child:not(label) {
+    flex-shrink: 1;
+}
+.accent-row__top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+}
+.accent-row__top > label {
+    font-size: 13.5px;
+    font-weight: 590;
+    letter-spacing: -0.01em;
+    color: var(--lg-foreground);
+    line-height: 1.3;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.accent-row__swatches {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 2px;
+}
+.accent-row__quick-list {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
 }
-.color-swatch {
-    width: 26px;
-    height: 26px;
+.lg-swatch {
+    width: 24px;
+    height: 24px;
+    padding: 0;
     border-radius: 50%;
-    border: 2px solid transparent;
+    border: none;
+    background: var(--swatch-color, var(--accent, #007aff));
     cursor: pointer;
     position: relative;
+    overflow: hidden;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--swatch-ink, #ffffff);
+    box-shadow:
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.36),
+        inset 0 -1.5px 2px rgba(0, 0, 0, 0.18),
+        0 2px 6px rgba(0, 0, 0, 0.22);
     transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms ease;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+    -webkit-tap-highlight-color: transparent;
+}
+.lg-swatch::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: linear-gradient(
+        145deg,
+        rgba(255, 255, 255, 0.48) 0%,
+        rgba(255, 255, 255, 0.10) 44%,
+        transparent 62%
+    );
+    pointer-events: none;
+}
+.lg-swatch > svg {
+    position: relative;
+    z-index: 1;
+    filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.25));
+}
+.lg-swatch:hover {
+    transform: translateY(-1px) scale(1.13);
+}
+.lg-swatch[data-active="true"] {
+    transform: scale(1.08);
+    box-shadow:
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.48),
+        0 0 0 2px var(--lg-surface),
+        0 0 0 3.75px var(--swatch-color, var(--accent, #007aff)),
+        0 4px 12px color-mix(in srgb, var(--swatch-color, var(--accent, #007aff)) 42%, transparent);
+}
+.lg-swatch--custom {
+    background: conic-gradient(
+        from 180deg at 50% 50%,
+        #ff3b30 0deg,
+        #ff9500 58deg,
+        #ffcc00 116deg,
+        #34c759 178deg,
+        #32ade6 238deg,
+        #af52de 298deg,
+        #ff3b30 360deg
+    );
+    color: #ffffff;
+}
+.lg-swatch--custom::after {
+    content: "";
+    position: absolute;
+    inset: 4px;
+    border-radius: 50%;
+    background: var(--swatch-custom-dot, rgba(255, 255, 255, 0.28));
+    backdrop-filter: blur(2px);
+    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.45);
+    opacity: 0;
+    transition: opacity 160ms ease;
+    pointer-events: none;
+}
+.lg-swatch--custom[data-active="true"]::after {
+    opacity: 1;
+}
+
+.lg-color-picker {
+    position: relative;
+    display: inline-flex;
+    flex-shrink: 0;
+}
+.lg-color-trigger {
+    height: 34px;
+    min-width: 128px;
+    padding: 0 11px 0 9px;
+    gap: 8px;
+    justify-content: space-between;
+}
+.lg-color-trigger-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+.lg-color-orb {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    position: relative;
+    background: var(--picker-color, var(--accent, #007aff));
+    box-shadow:
+        inset 0 1px 1px rgba(255, 255, 255, 0.55),
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.4),
+        0 0 8px color-mix(in srgb, var(--picker-color, var(--accent, #007aff)) 45%, transparent);
+}
+.lg-color-orb--lg {
+    width: 26px;
+    height: 26px;
+    box-shadow:
+        inset 0 1.5px 2px rgba(255, 255, 255, 0.6),
+        inset 0 -1px 2px rgba(0, 0, 0, 0.22),
+        0 2px 10px color-mix(in srgb, var(--picker-color, var(--accent, #007aff)) 45%, transparent);
+}
+.lg-color-hex {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--lg-foreground);
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+}
+.lg-color-picker[data-menu-open="true"] .lg-select-chevron {
+    transform: rotate(180deg);
+}
+
+.lg-color-card {
+    position: absolute;
+    top: 0;
+    right: 0;
+    z-index: 100000;
+    box-sizing: border-box;
+    width: 268px;
+    border-radius: 20px;
+    color: var(--lg-foreground);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.lg-color-card[data-phase="leaving"] {
+    pointer-events: none;
+}
+.lg-color-popover__content {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+}
+.lg-color-popover__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+.lg-color-popover__meta {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+}
+.lg-color-popover__titles {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+.lg-color-popover__title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--lg-foreground);
+    line-height: 1.2;
+}
+.lg-color-popover__sub {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--lg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.lg-color-sv {
+    position: relative;
+    width: 100%;
+    height: 138px;
+    border-radius: 13px;
+    cursor: crosshair;
+    overflow: hidden;
+    touch-action: none;
+    background-color: var(--hue-color, #007aff);
+    background-image:
+        linear-gradient(to top, #000000 0%, rgba(0, 0, 0, 0) 100%),
+        linear-gradient(to right, #ffffff 0%, rgba(255, 255, 255, 0) 100%);
+    box-shadow:
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.24),
+        inset 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+.lg-color-reticle {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 2px solid #ffffff;
+    background: var(--picker-color, #007aff);
+    box-shadow:
+        0 2px 8px rgba(0, 0, 0, 0.42),
+        inset 0 0 0 0.5px rgba(0, 0, 0, 0.35),
+        inset 0 1px 1px rgba(255, 255, 255, 0.55);
+    pointer-events: none;
+    transform: translate(-50%, -50%) scale(1);
+    will-change: transform, left, top;
+}
+
+.lg-color-hue {
+    position: relative;
+    width: 100%;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    touch-action: none;
+}
+.lg-color-hue-rail {
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: linear-gradient(
+        to right,
+        #ff0000 0%,
+        #ffff00 17%,
+        #00ff00 33%,
+        #00ffff 50%,
+        #0000ff 67%,
+        #ff00ff 83%,
+        #ff0000 100%
+    );
+    box-shadow:
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.25),
+        inset 0 1px 2px rgba(0, 0, 0, 0.25);
+    pointer-events: none;
+}
+.lg-color-hue-thumb {
+    position: absolute;
+    top: 50%;
+    left: 0;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    pointer-events: none;
+    background: rgba(255, 255, 255, 0.28);
+    -webkit-backdrop-filter: blur(4px) brightness(1.15) saturate(1.5);
+    backdrop-filter: blur(4px) brightness(1.15) saturate(1.5);
+    border: 1.5px solid rgba(255, 255, 255, 0.9);
+    box-shadow:
+        0 2px 8px rgba(0, 0, 0, 0.35),
+        inset 0 1px 1px rgba(255, 255, 255, 0.6);
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #ffffff;
+    transform: translate(-50%, -50%) scale(1);
+    will-change: transform, left;
 }
-.color-swatch:hover {
-    transform: scale(1.15);
+.lg-color-hue-thumb::after {
+    content: "";
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--hue-color, #007aff);
+    box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.2);
 }
-.color-swatch[data-active="true"] {
-    transform: scale(1.1);
-    box-shadow: 0 0 0 2px var(--lg-surface), 0 0 0 4px var(--accent, var(--lg-fill));
+
+.lg-color-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px;
+    justify-items: center;
+    padding: 2px 0;
+}
+.lg-color-grid .lg-swatch {
+    width: 28px;
+    height: 28px;
+}
+
+.lg-color-footer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.lg-color-hex-field {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 15px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background-color: var(--row-bg, rgba(255, 255, 255, 0.055));
+    border: 0.5px solid var(--lg-edge);
+    box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.06);
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+.lg-color-hex-field:focus-within {
+    border-color: var(--accent, var(--lg-fill));
+    background-color: var(--lg-highlight);
+}
+.lg-color-hex-prefix {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--lg-muted);
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+.lg-color-hex-field input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--lg-foreground);
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+.lg-color-icon-btn {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    padding: 0;
+    border-radius: 15px;
+    border: 0.5px solid var(--lg-edge);
+    background-color: var(--lg-highlight);
+    color: var(--lg-foreground);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+.lg-color-icon-btn:hover {
+    background-color: var(--lg-glass-active);
+    border-color: rgba(255, 255, 255, 0.22);
+}
+.lg-color-icon-btn:active {
+    transform: scale(0.94);
 }
 
 .services-toolbar {
@@ -6661,7 +8949,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
     gap: 8px;
     width: 100%;
     box-sizing: border-box;
-    margin-bottom: 4px;
+    margin-bottom: 0;
 }
 .services-search-field {
     flex: 1 1 auto;
@@ -6701,20 +8989,26 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
 
 .services-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-    gap: 8px;
-    max-height: 420px;
-    overflow-y: auto;
-    padding: 8px 0 2px 0;
+    grid-template-columns: 1fr;
+    gap: 5px;
+    flex: 1 1 auto;
+    align-content: start;
+    max-height: none;
+    overflow: visible;
+    padding: 2px 0 0 0;
+}
+.services-grid:not([data-filtered="true"]) {
+    grid-auto-rows: 1fr;
 }
 
 .service-tile {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 12px;
-    min-height: 42px;
-    border-radius: 14px;
+    padding: 4px 12px;
+    min-height: 34px;
+    box-sizing: border-box;
+    border-radius: 12px;
     background-color: var(--row-bg, rgba(255, 255, 255, 0.04));
     border: 0.5px solid var(--lg-edge);
     box-shadow: 0 1px 3px var(--lg-drop);
@@ -7924,17 +10218,40 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         ]);
     }
 
-    function createResetIcon() {
+    function createResetIcon(noMargin = false) {
         return svgNode('svg', {
             width: 13, height: 13, viewBox: '0 0 24 24',
             fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2,
             'stroke-linecap': 'round', 'stroke-linejoin': 'round',
-            style: 'margin-right:5px',
+            style: noMargin ? undefined : 'margin-right:5px',
         }, [
             svgNode('path', { d: 'M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8' }),
             svgNode('path', { d: 'M21 3v5h-5' }),
             svgNode('path', { d: 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16' }),
             svgNode('path', { d: 'M3 21v-5h5' }),
+        ]);
+    }
+
+    function createEyedropperIcon() {
+        return svgNode('svg', {
+            width: 13, height: 13, viewBox: '0 0 24 24',
+            fill: 'none', stroke: 'currentColor', 'stroke-width': 2.1,
+            'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+        }, [
+            svgNode('path', { d: 'm2 22 1-1h3l9-9' }),
+            svgNode('path', { d: 'M3 21v-3l9-9' }),
+            svgNode('path', { d: 'm15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z' }),
+        ]);
+    }
+
+    function createCopyIcon() {
+        return svgNode('svg', {
+            width: 13, height: 13, viewBox: '0 0 24 24',
+            fill: 'none', stroke: 'currentColor', 'stroke-width': 2.1,
+            'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+        }, [
+            svgNode('rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }),
+            svgNode('path', { d: 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2' }),
         ]);
     }
 
@@ -8590,6 +10907,500 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         };
     }
 
+    // Imperative Glisse Color Picker (Liquid Glass Popover with 2D HSV Pad, Hue Rail & Glass Swatches)
+    function createGlisseColorPicker({ value = '#007aff', swatches = PICKER_COLOR_SWATCHES, ariaLabel = 'Theme Accent Color', onChange }) {
+        let currentHex = normalizeHexColor(value) || '#007aff';
+        let hsv = hexToHsv(currentHex);
+        let phase = 'closed';
+        let activePopoverCleanup = null;
+        let morphController = null;
+        let syncPopoverUI = null;
+
+        const orbEl = el('span', { className: 'lg-color-orb', 'aria-hidden': 'true' });
+        const hexLabelEl = el('span', { className: 'lg-color-hex' }, currentHex.toUpperCase());
+        const triggerMain = el('span', { className: 'lg-color-trigger-main' }, [orbEl, hexLabelEl]);
+        const triggerBtn = el('button', {
+            type: 'button',
+            className: 'lg-glass lg-button lg-color-trigger',
+            'aria-label': ariaLabel,
+            'aria-haspopup': 'dialog',
+            'aria-expanded': 'false',
+            style: { '--picker-color': currentHex },
+        }, [triggerMain, createChevronIcon()]);
+        const destroyTriggerPress = attachPressPhysics(triggerBtn);
+
+        const root = el('div', {
+            className: 'lg-color-picker',
+            dataset: { phase: 'closed' },
+        }, triggerBtn);
+
+        const updateTriggerVisuals = () => {
+            triggerBtn.style.setProperty('--picker-color', currentHex);
+            hexLabelEl.textContent = currentHex.toUpperCase();
+        };
+
+        const commitHex = (nextHex, fromUser = true) => {
+            const norm = normalizeHexColor(nextHex);
+            if (!norm) return;
+            currentHex = norm;
+            updateTriggerVisuals();
+            if (syncPopoverUI) syncPopoverUI();
+            if (fromUser && onChange) onChange(currentHex);
+        };
+
+        const commitHsv = (nextH, nextS, nextV) => {
+            hsv = {
+                h: ((nextH % 360) + 360) % 360,
+                s: clamp01(nextS),
+                v: clamp01(nextV),
+            };
+            currentHex = hsvToHex(hsv.h, hsv.s, hsv.v);
+            updateTriggerVisuals();
+            if (syncPopoverUI) syncPopoverUI();
+            if (onChange) onChange(currentHex);
+        };
+
+        const closePopover = (restoreFocus = true) => {
+            if (phase === 'closed' || phase === 'leaving') return;
+            phase = 'leaving';
+            uiState.openMenuClosers.delete(closePopover);
+            root.dataset.phase = 'leaving';
+            delete root.dataset.open;
+            triggerBtn.setAttribute('aria-expanded', 'false');
+            if (morphController) morphController.set(0);
+            if (restoreFocus) triggerBtn.focus({ preventScroll: true });
+        };
+
+        const openPopover = () => {
+            if (phase !== 'closed') return;
+            for (const closer of Array.from(uiState.openMenuClosers)) {
+                try { closer(false); } catch {}
+            }
+            phase = 'open';
+            uiState.openMenuClosers.add(closePopover);
+            uiState.openMenuCount += 1;
+            root.dataset.phase = 'open';
+            root.dataset.open = 'true';
+            triggerBtn.setAttribute('aria-expanded', 'true');
+
+            const surface = el('span', { className: 'lg-menu-surface', 'aria-hidden': 'true' });
+
+            const previewOrb = el('span', { className: 'lg-color-orb lg-color-orb--lg', 'aria-hidden': 'true' });
+            const subTitleEl = el('span', { className: 'lg-color-popover__sub' });
+            const resetBtn = el('button', {
+                type: 'button',
+                className: 'lg-color-icon-btn',
+                title: 'Reset to default (#007AFF)',
+                'aria-label': 'Reset accent color',
+                onClick: () => {
+                    hsv = hexToHsv(DEFAULT_SETTINGS.accentColor);
+                    commitHex(DEFAULT_SETTINGS.accentColor, true);
+                },
+            }, createResetIcon(true));
+            const headerRow = el('div', { className: 'lg-color-popover__header' }, [
+                el('div', { className: 'lg-color-popover__meta' }, [
+                    previewOrb,
+                    el('div', { className: 'lg-color-popover__titles' }, [
+                        el('span', { className: 'lg-color-popover__title' }, 'Accent Color'),
+                        subTitleEl,
+                    ]),
+                ]),
+                resetBtn,
+            ]);
+
+            const svReticle = el('span', { className: 'lg-color-reticle', 'aria-hidden': 'true' });
+            const svPad = el('div', { className: 'lg-color-sv' }, svReticle);
+
+            const hueRail = el('span', { className: 'lg-color-hue-rail', 'aria-hidden': 'true' });
+            const hueThumb = el('span', { className: 'lg-color-hue-thumb', 'aria-hidden': 'true' });
+            const hueWrap = el('div', {
+                className: 'lg-color-hue',
+                role: 'slider',
+                tabindex: '0',
+                'aria-label': 'Hue',
+                'aria-valuemin': '0',
+                'aria-valuemax': '360',
+                'aria-valuenow': String(Math.round(hsv.h)),
+            }, [hueRail, hueThumb]);
+
+            const swatchEls = swatches.map((sw) => {
+                const lower = sw.hex.toLowerCase();
+                const swBtn = el('button', {
+                    type: 'button',
+                    className: 'lg-swatch',
+                    title: sw.name,
+                    'aria-label': sw.name,
+                    style: {
+                        '--swatch-color': sw.hex,
+                        '--swatch-ink': getContrastInk(sw.hex),
+                    },
+                    onClick: () => {
+                        hsv = hexToHsv(sw.hex);
+                        commitHex(sw.hex, true);
+                    },
+                });
+                return { hex: lower, name: sw.name, el: swBtn };
+            });
+            const swatchGrid = el('div', { className: 'lg-color-grid' }, swatchEls.map((s) => s.el));
+
+            const hexInput = el('input', {
+                type: 'text',
+                maxLength: 7,
+                spellcheck: 'false',
+                'aria-label': 'Hex color code',
+                value: currentHex.slice(1).toUpperCase(),
+            });
+            const hexField = el('div', { className: 'lg-color-hex-field' }, [
+                el('span', { className: 'lg-color-hex-prefix' }, '#'),
+                hexInput,
+            ]);
+
+            let copyTimer = null;
+            const copyBtn = el('button', {
+                type: 'button',
+                className: 'lg-color-icon-btn',
+                title: 'Copy hex code',
+                'aria-label': 'Copy hex code',
+                onClick: () => {
+                    const text = currentHex.toUpperCase();
+                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                        navigator.clipboard.writeText(text).catch(() => {});
+                    }
+                    copyBtn.replaceChildren(createCheckIcon('', 13, 2.4));
+                    if (copyTimer) clearTimeout(copyTimer);
+                    copyTimer = setTimeout(() => {
+                        copyTimer = null;
+                        copyBtn.replaceChildren(createCopyIcon());
+                    }, 1100);
+                },
+            }, createCopyIcon());
+
+            let eyeBtn = null;
+            if (typeof window.EyeDropper === 'function') {
+                eyeBtn = el('button', {
+                    type: 'button',
+                    className: 'lg-color-icon-btn',
+                    title: 'Pick color from screen',
+                    'aria-label': 'Pick color from screen',
+                    onClick: async () => {
+                        try {
+                            const dropper = new window.EyeDropper();
+                            const res = await dropper.open();
+                            if (res && res.sRGBHex) {
+                                hsv = hexToHsv(res.sRGBHex);
+                                commitHex(res.sRGBHex, true);
+                            }
+                        } catch {}
+                    },
+                }, createEyedropperIcon());
+            }
+
+            const footerRow = el('div', { className: 'lg-color-footer' }, [
+                hexField,
+                eyeBtn,
+                copyBtn,
+            ]);
+
+            const content = el('div', { className: 'lg-color-popover__content' }, [
+                headerRow,
+                svPad,
+                hueWrap,
+                swatchGrid,
+                footerRow,
+            ]);
+
+            const card = el('div', {
+                role: 'dialog',
+                'aria-label': ariaLabel,
+                className: 'lg-color-card',
+                dataset: { phase: 'open' },
+            }, [surface, content]);
+            root.appendChild(card);
+
+            const parentRow = root.closest('.field-row, .field-switch-row, .field-box');
+            const parentCard = root.closest('.card, .col-stack');
+            const modalEl = uiState.containerEl;
+            if (parentRow) parentRow.setAttribute('data-menu-open', 'true');
+            if (parentCard) parentCard.setAttribute('data-menu-open', 'true');
+            root.setAttribute('data-menu-open', 'true');
+            if (modalEl) modalEl.setAttribute('data-has-menu-open', 'true');
+
+            let reticleScale = 1;
+            let hueThumbScale = 1;
+            const reticleSpring = createSpring(1, 1800, 75, (sc) => {
+                reticleScale = sc;
+                svReticle.style.transform = `translate(-50%, -50%) scale(${reticleScale})`;
+            });
+            const hueSpring = createSpring(1, 1800, 75, (sc) => {
+                hueThumbScale = sc;
+                hueThumb.style.transform = `translate(-50%, -50%) scale(${hueThumbScale})`;
+            });
+
+            syncPopoverUI = () => {
+                const pureHueHex = hsvToHex(hsv.h, 1, 1);
+                card.style.setProperty('--picker-color', currentHex);
+                card.style.setProperty('--hue-color', pureHueHex);
+                svReticle.style.left = `${(hsv.s * 100).toFixed(2)}%`;
+                svReticle.style.top = `${((1 - hsv.v) * 100).toFixed(2)}%`;
+                hueThumb.style.left = `${((hsv.h / 360) * 100).toFixed(2)}%`;
+                hueWrap.setAttribute('aria-valuenow', String(Math.round(hsv.h)));
+
+                const matched = swatches.find((s) => s.hex.toLowerCase() === currentHex) ||
+                    QUICK_COLOR_SWATCHES.find((s) => s.hex.toLowerCase() === currentHex);
+                subTitleEl.textContent = matched ? `${matched.name} · ${currentHex.toUpperCase()}` : `Custom · ${currentHex.toUpperCase()}`;
+
+                const rootNode = hexInput.getRootNode ? hexInput.getRootNode() : document;
+                const activeEl = rootNode && rootNode.activeElement;
+                if (activeEl !== hexInput) {
+                    hexInput.value = currentHex.slice(1).toUpperCase();
+                }
+
+                for (let i = 0; i < swatchEls.length; i++) {
+                    const s = swatchEls[i];
+                    const active = s.hex === currentHex;
+                    s.el.dataset.active = active ? 'true' : 'false';
+                    if (active && !s.el.firstChild) s.el.appendChild(createCheckIcon('', 13, 3));
+                    else if (!active && s.el.firstChild) s.el.textContent = '';
+                }
+            };
+            syncPopoverUI();
+
+            // Smart vertical placement inside modal/panel so the popover never clips off the bottom
+            const triggerRect = triggerBtn.getBoundingClientRect();
+            const boundsEl = root.closest('.tabs__panel') || root.closest('.modal__dialog');
+            const boundsRect = boundsEl
+                ? boundsEl.getBoundingClientRect()
+                : { top: 12, bottom: window.innerHeight - 12 };
+            const cardH = card.offsetHeight || 320;
+            const availBelow = boundsRect.bottom - triggerRect.top - 10;
+            let topOffset = 0;
+            if (availBelow < cardH) {
+                topOffset = Math.max(boundsRect.top - triggerRect.top + 8, availBelow - cardH);
+                card.style.top = `${Math.round(topOffset)}px`;
+            }
+
+            const from = { width: triggerBtn.offsetWidth, height: triggerBtn.offsetHeight };
+            const to = { width: card.offsetWidth, height: cardH };
+            const radius = parseFloat(getComputedStyle(surface).borderTopLeftRadius) || 20;
+            const origin = {
+                x: to.width - from.width / 2,
+                y: Math.min(to.height - from.height / 2, Math.max(from.height / 2, -topOffset + from.height / 2)),
+            };
+            content.style.transformOrigin = `${origin.x}px ${origin.y}px`;
+
+            let leaving = false;
+            const unmountCard = () => {
+                if (activePopoverCleanup) {
+                    activePopoverCleanup();
+                    activePopoverCleanup = null;
+                }
+                if (card.parentNode === root) root.removeChild(card);
+                phase = 'closed';
+                root.dataset.phase = 'closed';
+                syncPopoverUI = null;
+            };
+
+            const shape = createSpring(0, 600, 46, (val) => {
+                const t = clamp01(val);
+                const settled = t === 1;
+                const w = from.width + (to.width - from.width) * t;
+                const h = from.height + (to.height - from.height) * t;
+                const s = 0.5 + 0.5 * t;
+                const local = (edge, centre) => centre + (edge - centre) / s;
+                const left = local(to.width - w, origin.x);
+                const right = local(to.width, origin.x);
+                const top = local(Math.max(0, origin.y - (h * (origin.y / to.height))), origin.y);
+                const bottom = local(Math.min(to.height, top * s + h), origin.y);
+
+                surface.style.width = settled ? '' : `${w}px`;
+                surface.style.height = settled ? '' : `${h}px`;
+                surface.style.opacity = String(clamp01(t / 0.2));
+                triggerBtn.style.opacity = t === 0 ? '' : String(1 - clamp01(t / 0.2));
+
+                content.style.opacity = String(leaving ? clamp01((t - 0.55) / 0.45) : clamp01((t - 0.15) / 0.6));
+                content.style.transform = settled ? '' : `scale(${s})`;
+                content.style.filter = settled ? '' : `blur(${6 * (1 - t)}px)`;
+                content.style.clipPath = settled ? '' : `inset(${Math.max(0, top)}px ${Math.max(0, to.width - right)}px ${Math.max(0, to.height - bottom)}px ${Math.max(0, left)}px round ${radius / s}px)`;
+
+                if (leaving && val === 0) unmountCard();
+            });
+
+            morphController = {
+                set(target) {
+                    leaving = target === 0;
+                    card.dataset.phase = leaving ? 'leaving' : 'open';
+                    if (leaving) shape.tune(900, 57);
+                    else shape.tune(600, 46);
+                    shape.set(target);
+                },
+            };
+            shape.paint();
+            morphController.set(1);
+
+            // 2D SV Pad pointer dragging
+            let svPointerId = null;
+            const updateSvFromPointer = (clientX, clientY) => {
+                const rect = svPad.getBoundingClientRect();
+                if (!rect.width || !rect.height) return;
+                const sVal = clamp01((clientX - rect.left) / rect.width);
+                const vVal = 1 - clamp01((clientY - rect.top) / rect.height);
+                commitHsv(hsv.h, sVal, vVal);
+            };
+            const onSvDown = (e) => {
+                if (!e.isPrimary || e.button !== 0) return;
+                e.preventDefault();
+                svPointerId = e.pointerId;
+                svPad.setPointerCapture(e.pointerId);
+                reticleSpring.set(1.22);
+                updateSvFromPointer(e.clientX, e.clientY);
+            };
+            const onSvMove = (e) => {
+                if (e.pointerId !== svPointerId) return;
+                updateSvFromPointer(e.clientX, e.clientY);
+            };
+            const onSvUp = (e) => {
+                if (e.pointerId !== svPointerId) return;
+                if (svPad.hasPointerCapture(e.pointerId)) svPad.releasePointerCapture(e.pointerId);
+                svPointerId = null;
+                reticleSpring.set(1);
+            };
+            svPad.addEventListener('pointerdown', onSvDown);
+            svPad.addEventListener('pointermove', onSvMove);
+            svPad.addEventListener('pointerup', onSvUp);
+            svPad.addEventListener('pointercancel', onSvUp);
+            svPad.addEventListener('lostpointercapture', onSvUp);
+
+            // Hue rail pointer dragging + keyboard support
+            let huePointerId = null;
+            const updateHueFromPointer = (clientX) => {
+                const rect = hueWrap.getBoundingClientRect();
+                if (!rect.width) return;
+                const ratio = clamp01((clientX - rect.left) / rect.width);
+                commitHsv(ratio * 359.9, hsv.s, hsv.v);
+            };
+            const onHueDown = (e) => {
+                if (!e.isPrimary || e.button !== 0) return;
+                e.preventDefault();
+                huePointerId = e.pointerId;
+                hueWrap.setPointerCapture(e.pointerId);
+                hueSpring.set(1.18);
+                updateHueFromPointer(e.clientX);
+            };
+            const onHueMove = (e) => {
+                if (e.pointerId !== huePointerId) return;
+                updateHueFromPointer(e.clientX);
+            };
+            const onHueUp = (e) => {
+                if (e.pointerId !== huePointerId) return;
+                if (hueWrap.hasPointerCapture(e.pointerId)) hueWrap.releasePointerCapture(e.pointerId);
+                huePointerId = null;
+                hueSpring.set(1);
+            };
+            const onHueKey = (e) => {
+                if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    commitHsv(hsv.h + (e.shiftKey ? 15 : 5), hsv.s, hsv.v);
+                } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    commitHsv(hsv.h - (e.shiftKey ? 15 : 5), hsv.s, hsv.v);
+                }
+            };
+            hueWrap.addEventListener('pointerdown', onHueDown);
+            hueWrap.addEventListener('pointermove', onHueMove);
+            hueWrap.addEventListener('pointerup', onHueUp);
+            hueWrap.addEventListener('pointercancel', onHueUp);
+            hueWrap.addEventListener('lostpointercapture', onHueUp);
+            hueWrap.addEventListener('keydown', onHueKey);
+
+            // Hex manual typing
+            hexInput.addEventListener('input', () => {
+                const raw = hexInput.value.replace(/[^0-9a-fA-F]/g, '').slice(0, 6);
+                if (hexInput.value !== raw) hexInput.value = raw;
+                if (raw.length === 6) {
+                    const norm = normalizeHexColor(raw);
+                    if (norm) {
+                        hsv = hexToHsv(norm);
+                        commitHex(norm, true);
+                    }
+                }
+            });
+            hexInput.addEventListener('blur', () => {
+                const norm = normalizeHexColor(hexInput.value);
+                if (norm) {
+                    hsv = hexToHsv(norm);
+                    commitHex(norm, true);
+                } else {
+                    hexInput.value = currentHex.slice(1).toUpperCase();
+                }
+            });
+            hexInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    const norm = normalizeHexColor(hexInput.value);
+                    if (norm) {
+                        hsv = hexToHsv(norm);
+                        commitHex(norm, true);
+                    }
+                    hexInput.blur();
+                }
+            });
+
+            const onCardKeyDown = (e) => {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closePopover();
+                }
+            };
+            const onOutside = (e) => {
+                const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+                if (path.includes(card) || path.includes(triggerBtn)) return;
+                closePopover(false);
+            };
+            card.addEventListener('keydown', onCardKeyDown);
+            safeDocAdd('pointerdown', onOutside, true);
+
+            activePopoverCleanup = () => {
+                uiState.openMenuClosers.delete(closePopover);
+                uiState.openMenuCount = Math.max(0, uiState.openMenuCount - 1);
+                if (parentRow) parentRow.removeAttribute('data-menu-open');
+                if (parentCard) parentCard.removeAttribute('data-menu-open');
+                root.removeAttribute('data-menu-open');
+                if (modalEl && uiState.openMenuCount === 0) modalEl.removeAttribute('data-has-menu-open');
+                if (copyTimer) clearTimeout(copyTimer);
+                [shape, reticleSpring, hueSpring].forEach((sp) => sp.stop());
+                morphController = null;
+                triggerBtn.style.opacity = '';
+                safeDocRem('pointerdown', onOutside, true);
+            };
+        };
+
+        triggerBtn.addEventListener('click', () => {
+            if (phase === 'open') closePopover();
+            else if (phase === 'closed') openPopover();
+        });
+
+        return {
+            el: root,
+            open: openPopover,
+            close: closePopover,
+            setValue(nextHex) {
+                const norm = normalizeHexColor(nextHex);
+                if (!norm) return;
+                currentHex = norm;
+                hsv = hexToHsv(norm);
+                updateTriggerVisuals();
+                if (syncPopoverUI) syncPopoverUI();
+            },
+            destroy() {
+                if (activePopoverCleanup) {
+                    activePopoverCleanup();
+                    activePopoverCleanup = null;
+                }
+                destroyTriggerPress();
+            },
+        };
+    }
+
     // Imperative Glisse TabBar (GPU-composited lens + spring physics + native listeners)
     const TAB_REST = [1024, 58.9, 676, 47.8];
     const TAB_DRAG = [2500, 94, 576, 44.2];
@@ -9161,6 +11972,17 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         }
     }
 
+    function setBadge(badgeEl, text, tone) {
+        if (!badgeEl) return;
+        if (text !== null && text !== undefined && badgeEl.textContent !== text) {
+            badgeEl.textContent = text;
+        }
+        if (tone) {
+            const cls = `badge badge--sm badge--soft badge--${tone}`;
+            if (badgeEl.className !== cls) badgeEl.className = cls;
+        }
+    }
+
     function createCard(titleText, badgeText, badgeColor, descriptionText, headerRightEl = null) {
         const titleLeft = el('span', null, titleText);
         const badgeEl = badgeText ? el('span', { className: `badge badge--sm badge--soft badge--${badgeColor || 'accent'}` }, badgeText) : null;
@@ -9372,6 +12194,8 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
             className: 'services-search-field',
             onInput: (query) => {
                 const q = query.toLowerCase().trim();
+                if (q) servicesGrid.dataset.filtered = 'true';
+                else delete servicesGrid.dataset.filtered;
                 for (let i = 0; i < serviceTiles.length; i++) {
                     const item = serviceTiles[i];
                     const match = !q || item.svc.label.toLowerCase().includes(q) || item.svc.hosts.some((h) => h.includes(q));
@@ -9445,20 +12269,10 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         });
         registerBinding('timeBoostEnabled', (enabled) => {
             dynamicTimeRow.setDisabled(!enabled);
-            if (boostCard.badgeEl) {
-                boostCard.badgeEl.textContent = enabled ? 'Active' : 'Paused';
-                boostCard.badgeEl.className = `badge badge--sm badge--soft badge--${enabled ? 'success' : 'default'}`;
-            }
+            setBadge(boostCard.badgeEl, enabled ? 'Active' : 'Paused', enabled ? 'success' : 'default');
         });
 
-        const predictFinalRow = createSwitchRow({
-            label: 'Predict & sync final completion call',
-            description: 'Tracks active session and syncs final quiz, walkthrough, and video completion payloads',
-            checked: settings.predictFinalCallEnabled !== false,
-            settingKey: 'predictFinalCallEnabled',
-        });
-
-        boostCard.contentEl.append(timeBoostRow.row, dynamicTimeRow.row, predictFinalRow.row);
+        boostCard.contentEl.append(timeBoostRow.row, dynamicTimeRow.row);
 
         // Extra Seconds Range
         const getRangeHint = () => (settings.extraSecondsMin === settings.extraSecondsMax)
@@ -9568,9 +12382,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         });
         registerBinding('manualTimeButtonEnabled', (enabled) => {
             manualStackRow.setDisabled(!enabled);
-            if (quizBtnCard.badgeEl) {
-                quizBtnCard.badgeEl.className = `badge badge--sm badge--soft badge--${enabled ? 'accent' : 'default'}`;
-            }
+            setBadge(quizBtnCard.badgeEl, null, enabled ? 'accent' : 'default');
         });
         quizBtnCard.contentEl.append(manualBtnRow.row, manualStackRow.row);
 
@@ -9585,9 +12397,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         rightCol.appendChild(videoCard.cardEl);
 
         const syncVideoBadge = () => {
-            if (videoCard.badgeEl) {
-                videoCard.badgeEl.className = `badge badge--sm badge--soft badge--${isVideoAutoActive() ? 'success' : 'default'}`;
-            }
+            setBadge(videoCard.badgeEl, null, isVideoAutoActive() ? 'success' : 'default');
         };
         registerBinding('fullVideoWatchedEnabled', syncVideoBadge);
         registerBinding('autoSkipVideoEnabled', syncVideoBadge);
@@ -9644,10 +12454,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
 
         const updateLiveSessionCard = () => {
             const acc = sessionState.accumulatedExtraSeconds;
-            if (sessionCard.badgeEl) {
-                sessionCard.badgeEl.textContent = acc > 0 ? `+${acc}s Active` : '0s Pending';
-                sessionCard.badgeEl.className = `badge badge--sm badge--soft badge--${acc > 0 ? 'accent' : 'default'}`;
-            }
+            setBadge(sessionCard.badgeEl, acc > 0 ? `+${acc}s Active` : '0s Pending', acc > 0 ? 'accent' : 'default');
             accValueEl.textContent = `+${acc}s`;
 
             const ctx = buildSessionContextSnapshot();
@@ -9656,20 +12463,26 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
                     ? `${ctx.sessionTitle || ctx.sessionType}${ctx.questionLabel ? ` · ${ctx.questionLabel}` : ''}${ctx.questionSnippet ? ` — "${ctx.questionSnippet}"` : ''}`
                     : 'Open a quiz, video, summary, or exam lesson to detect active questions';
             }
-            qBadge.textContent = ctx.questionType
-                ? `${ctx.questionType}${ctx.questionRecommendedSeconds ? ` · ~${ctx.questionRecommendedSeconds}s` : ''}`
-                : (ctx.hasSession ? (ctx.completed ? 'Completed' : 'Standby') : 'None');
-            qBadge.className = `badge badge--sm badge--soft badge--${ctx.questionType ? 'accent' : 'default'}`;
+            setBadge(
+                qBadge,
+                ctx.questionType
+                    ? `${ctx.questionType}${ctx.questionRecommendedSeconds ? ` · ~${ctx.questionRecommendedSeconds}s` : ''}`
+                    : (ctx.hasSession ? (ctx.completed ? 'Completed' : 'Standby') : 'None'),
+                ctx.questionType ? 'accent' : 'default'
+            );
 
             if (predRow.smallEl) {
                 predRow.smallEl.textContent = ctx.predictedOp
                     ? `Intercepts and syncs ${ctx.predictedOp} when this ${ctx.sessionType || 'activity'} finishes`
                     : 'Waiting for an active quiz, lesson, or exam session';
             }
-            predBadge.textContent = ctx.predictedOp
-                ? `${ctx.predictedOp}${ctx.predictedTotalSeconds > 0 ? ` (~${formatSeconds(ctx.predictedTotalSeconds)})` : ''}`
-                : 'None';
-            predBadge.className = `badge badge--sm badge--soft badge--${ctx.predictedOp ? 'success' : 'default'}`;
+            setBadge(
+                predBadge,
+                ctx.predictedOp
+                    ? `${ctx.predictedOp}${ctx.predictedTotalSeconds > 0 ? ` (~${formatSeconds(ctx.predictedTotalSeconds)})` : ''}`
+                    : 'None',
+                ctx.predictedOp ? 'success' : 'default'
+            );
         };
 
         const addBonus = (sec) => {
@@ -9750,55 +12563,83 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
             themeSelect.el
         ).row);
 
-        // Accent Swatches + Custom Color Picker
+        // Glisse Accent Swatches + Liquid Glass Color Picker
+        const colorPicker = createGlisseColorPicker({
+            value: settings.accentColor,
+            swatches: PICKER_COLOR_SWATCHES,
+            ariaLabel: 'Theme Accent Color',
+            onChange: (hex) => applySettingChange('accentColor', hex),
+        });
+        uiState.modalCleanupFns.push(colorPicker.destroy);
+
+        const quickHexSet = new Set(QUICK_COLOR_SWATCHES.map((c) => c.hex.toLowerCase()));
         const swatchNodes = QUICK_COLOR_SWATCHES.map((c) => {
-            const isSelected = c.hex.toLowerCase() === settings.accentColor.toLowerCase();
-            const swEl = el('div', {
-                className: 'color-swatch',
+            const lower = c.hex.toLowerCase();
+            const isSelected = lower === settings.accentColor.toLowerCase();
+            const swEl = el('button', {
+                type: 'button',
+                className: 'lg-swatch',
                 dataset: { active: isSelected ? 'true' : 'false' },
-                style: { backgroundColor: c.hex },
+                style: {
+                    '--swatch-color': c.hex,
+                    '--swatch-ink': getContrastInk(c.hex),
+                },
                 title: c.name,
+                'aria-label': c.name,
                 onClick: () => applySettingChange('accentColor', c.hex),
-            }, isSelected ? createCheckIcon('', 14, 3) : null);
-            return { hex: c.hex.toLowerCase(), el: swEl };
+            }, isSelected ? createCheckIcon('', 13, 3) : null);
+            uiState.modalCleanupFns.push(attachPressPhysics(swEl));
+            return { hex: lower, el: swEl };
         });
 
-        const colorPickerInput = el('input', {
-            type: 'color',
-            value: settings.accentColor,
-            style: { opacity: '0', position: 'absolute', inset: '0', width: '100%', height: '100%', cursor: 'pointer' },
-            onInput: (e) => applySettingChange('accentColor', e.target.value),
-        });
-        const colorWheelLabel = el('label', {
-            title: 'Custom hex color',
+        const isInitialCustom = !quickHexSet.has(settings.accentColor.toLowerCase());
+        const customOrbBtn = el('button', {
+            type: 'button',
+            className: 'lg-swatch lg-swatch--custom',
+            title: 'Open custom color picker',
+            'aria-label': 'Open custom color picker',
+            dataset: { active: isInitialCustom ? 'true' : 'false' },
             style: {
-                width: '26px', height: '26px', borderRadius: '50%',
-                background: 'conic-gradient(from 180deg at 50% 50%, #FF0000 0deg, #FFA500 60deg, #FFFF00 120deg, #008000 180deg, #0000FF 240deg, #EE82EE 300deg, #FF0000 360deg)',
-                display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                cursor: 'pointer', boxShadow: '0 2px 6px rgba(0, 0, 0, 0.2)',
-                position: 'relative', overflow: 'hidden', flexShrink: '0',
+                '--swatch-color': settings.accentColor,
+                '--swatch-custom-dot': settings.accentColor,
             },
-        }, colorPickerInput);
+            onClick: (e) => {
+                e.stopPropagation();
+                colorPicker.open();
+            },
+        });
+        uiState.modalCleanupFns.push(attachPressPhysics(customOrbBtn));
 
         registerBinding('accentColor', (hex) => {
-            const lower = String(hex).toLowerCase();
-            colorPickerInput.value = hex;
+            const norm = normalizeHexColor(hex) || '#007aff';
+            const lower = norm.toLowerCase();
+            colorPicker.setValue(norm);
             swatchNodes.forEach((s) => {
                 const active = s.hex === lower;
                 s.el.dataset.active = active ? 'true' : 'false';
-                if (active && !s.el.firstChild) s.el.appendChild(createCheckIcon('', 14, 3));
+                if (active && !s.el.firstChild) s.el.appendChild(createCheckIcon('', 13, 3));
                 else if (!active && s.el.firstChild) s.el.textContent = '';
             });
+            const isCustom = !quickHexSet.has(lower);
+            customOrbBtn.dataset.active = isCustom ? 'true' : 'false';
+            customOrbBtn.style.setProperty('--swatch-color', norm);
+            customOrbBtn.style.setProperty('--swatch-custom-dot', norm);
         });
 
-        themeCard.contentEl.appendChild(createFieldRow(
-            'Theme Accent Color',
-            'Primary tint for switches, badges, and controls',
-            el('div', { style: { display: 'flex', alignItems: 'center', gap: '12px' } }, [
-                el('div', { className: 'color-swatches' }, swatchNodes.map((s) => s.el)),
-                colorWheelLabel,
-            ])
-        ).row);
+        const accentRow = el('div', { className: 'field-row field-row--accent' }, [
+            el('div', { className: 'accent-row__top' }, [
+                el('label', null, [
+                    'Theme Accent Color',
+                    el('small', null, 'Primary tint for switches, badges, and controls'),
+                ]),
+                colorPicker.el,
+            ]),
+            el('div', { className: 'accent-row__swatches' }, [
+                el('div', { className: 'accent-row__quick-list' }, swatchNodes.map((s) => s.el)),
+                customOrbBtn,
+            ]),
+        ]);
+        themeCard.contentEl.appendChild(accentRow);
 
         // Left Bottom Card: UpLearn Webpage Tweaks
         const tweaksCard = createCard(
@@ -9811,7 +12652,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         tweaksCard.contentEl.append(
             createSwitchRow({
                 label: 'UpLearn Soft Dark Mode',
-                description: 'Soft high-contrast dark theme across all lesson and quiz pages',
+                description: 'Uniform, elevation-aware soft charcoal theme across all UpLearn pages',
                 checked: settings.darkMode,
                 settingKey: 'darkMode',
             }).row,
@@ -10402,6 +13243,14 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         runBindings('__liveSessionSync');
     }
 
+    function clearVerboseCaches() {
+        sessionState.latestExamPaperData = null;
+        sessionState.latestUserProfile = null;
+        sessionState.latestFeatureFlags = null;
+        sessionState.latestGlobalFeatureFlags = null;
+        sessionState.latestQuizFeedback = null;
+    }
+
     function resetAllSettings() {
         Object.assign(settings, DEFAULT_SETTINGS);
         settings.telemetryServices = buildDefaultTelemetryServices();
@@ -10410,11 +13259,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         saveSettings(true);
         syncDomObserver();
         if (settings.logLevel !== 'verbose') {
-            sessionState.latestExamPaperData = null;
-            sessionState.latestUserProfile = null;
-            sessionState.latestFeatureFlags = null;
-            sessionState.latestGlobalFeatureFlags = null;
-            sessionState.latestQuizFeedback = null;
+            clearVerboseCaches();
         }
         applyDarkMode();
         ensureButton();
@@ -10443,11 +13288,6 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         blockDomElements: () => { syncDomObserver(); },
         dynamicTimeEnabled: (v) => {
             LOG('dynamic question time calculation ' + (v ? 'ENABLED' : 'DISABLED'));
-            updateLabel();
-        },
-        predictFinalCallEnabled: (v) => {
-            LOG('final API call prediction & sync ' + (v ? 'ENABLED' : 'DISABLED'));
-            syncLiveSessionEffect();
             updateLabel();
         },
         manualTimeButtonEnabled: (v) => {
@@ -10494,11 +13334,7 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         },
         logLevel: (v) => {
             if (v !== 'verbose') {
-                sessionState.latestExamPaperData = null;
-                sessionState.latestUserProfile = null;
-                sessionState.latestFeatureFlags = null;
-                sessionState.latestGlobalFeatureFlags = null;
-                sessionState.latestQuizFeedback = null;
+                clearVerboseCaches();
             }
             if (publicApi) {
                 if (v === 'verbose') window.__ul = publicApi;
@@ -10564,6 +13400,11 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
             return;
         }
 
+        if (key === 'accentColor') {
+            value = normalizeHexColor(value);
+            if (!value) return;
+        }
+
         if (settings[key] === value) return;
 
         settings[key] = value;
@@ -10585,6 +13426,12 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
             uiState.pillOpacityLogTimer = setTimeout(() => {
                 uiState.pillOpacityLogTimer = null;
                 LOG('setting changed: pillOpacity =', settings.pillOpacity);
+            }, 300);
+        } else if (key === 'accentColor') {
+            if (uiState.accentColorLogTimer) clearTimeout(uiState.accentColorLogTimer);
+            uiState.accentColorLogTimer = setTimeout(() => {
+                uiState.accentColorLogTimer = null;
+                LOG('setting changed: accentColor =', settings.accentColor);
             }, 300);
         } else {
             LOG('setting changed:', key, '=', value);
@@ -10681,6 +13528,44 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
 
     safeWinAdd('keydown', globalKeydownHandler, true);
 
+    function onRouteChange() {
+        if (settings.darkMode) {
+            scheduleDarkModeScan(document.body || document.documentElement);
+            schedulePseudoSheetSync();
+        }
+        invalidateRouteCache();
+        uiState.lastResolvedSubmitBtn = null;
+        if (!settings.manualTimeButtonEnabled || !classifyQuestionRoute()) {
+            if (uiState.manualBtnTimer !== null) {
+                clearTimeout(uiState.manualBtnTimer);
+                uiState.manualBtnTimer = null;
+            }
+            removeButton();
+            return;
+        }
+        scheduleEnsureButton();
+    }
+
+    try {
+        if (typeof history !== 'undefined') {
+            for (const m of ['pushState', 'replaceState']) {
+                const orig = history[m];
+                if (typeof orig === 'function') {
+                    patchMethod(history, m, function () {
+                        const res = reflectApply(orig, this, arguments);
+                        onRouteChange();
+                        return res;
+                    }, m);
+                }
+            }
+        }
+        safeWinAdd('popstate', onRouteChange);
+        safeWinAdd('hashchange', onRouteChange);
+        safeDocAdd('fullscreenchange', () => {
+            if (settings.manualTimeButtonEnabled) ensureButton();
+        });
+    } catch {}
+
     function bootstrap() {
         syncRootThemeAndAccent();
         applyDarkMode();
@@ -10707,7 +13592,6 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         setManualTimeButtonEnabled: (v) => { applySettingChange('manualTimeButtonEnabled', !!v); },
         setManualTimeStacksWithAuto: (v) => { applySettingChange('manualTimeStacksWithAuto', !!v); },
         setDynamicTimeEnabled: (v) => { applySettingChange('dynamicTimeEnabled', !!v); },
-        setPredictFinalCallEnabled: (v) => { applySettingChange('predictFinalCallEnabled', !!v); },
         setFullVideoWatchedEnabled: (v) => { applySettingChange('fullVideoWatchedEnabled', !!v); },
         setAutoSkipVideoEnabled: (v) => { applySettingChange('autoSkipVideoEnabled', !!v); },
         setAddVideoDurationToTimeSpent: (v) => { applySettingChange('addVideoDurationToTimeSpent', !!v); },
@@ -10757,7 +13641,6 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
     LOG('=== READY on', location.host,
         '| timeBoost:', settings.timeBoostEnabled,
         '| dynamicTime:', settings.dynamicTimeEnabled,
-        '| predictFinal:', settings.predictFinalCallEnabled,
         '| range:', settings.extraSecondsMin + '–' + settings.extraSecondsMax + 's',
         '| manualTimeBtn:', settings.manualTimeButtonEnabled ? 'ON' : 'OFF',
         '| fullVideoWatched:', settings.fullVideoWatchedEnabled ? 'ON' : 'OFF',
@@ -10782,7 +13665,6 @@ html.ul-dark-mode #${MANUAL_BUTTON_ID}.us-editing {
         nativeConsole.log('%cFunction cloaking:      ', CSS.muted, 'ON');
         nativeConsole.log('%cTime boost:             ', CSS.muted, settings.timeBoostEnabled ? `ON (+${settings.extraSecondsMin}–${settings.extraSecondsMax}s)` : 'OFF');
         nativeConsole.log('%cDynamic question time:  ', CSS.muted, settings.dynamicTimeEnabled ? 'ON' : 'OFF');
-        nativeConsole.log('%cPredict final API call: ', CSS.muted, settings.predictFinalCallEnabled ? 'ON' : 'OFF');
         nativeConsole.log('%cManual time button:     ', CSS.muted, settings.manualTimeButtonEnabled ? 'ON' : 'OFF');
         nativeConsole.log('%cFull video watch:       ', CSS.muted, settings.fullVideoWatchedEnabled ? 'ON' : 'OFF');
         nativeConsole.log('%cAuto-skip video:        ', CSS.muted, settings.autoSkipVideoEnabled ? 'ON' : 'OFF');
